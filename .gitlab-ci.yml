@@ -1,0 +1,76 @@
+# ============================================================
+# .gitlab-ci.yml — ClickHouse Migration Toolkit CI
+#
+# This pipeline runs static analysis and a syntax check on
+# every push. It does NOT run migrations — migrations are
+# always run manually by the operator.
+#
+# To use: set no CI/CD variables required for lint-only.
+# For integration tests against real services, set:
+#   CH_GCP_HOST, CH_GCP_PASSWORD, CH_AWS_HOST, CH_AWS_PASSWORD
+# in GitLab → Settings → CI/CD → Variables (masked + protected).
+# ============================================================
+
+default:
+  image: python:3.11-slim
+
+stages:
+  - lint
+  - test
+
+# ── Lint ──────────────────────────────────────────────────────
+
+syntax-check:
+  stage: lint
+  script:
+    - pip install clickhouse-connect --quiet
+    - echo "Checking syntax..."
+    - python -m py_compile ch_migrate.py   && echo "✓ ch_migrate.py"
+    - python -m py_compile ch_setup.py     && echo "✓ ch_setup.py"
+    - python -m py_compile ch_validate.py  && echo "✓ ch_validate.py"
+    - python -m py_compile ch_status.py    && echo "✓ ch_status.py"
+    - python -m py_compile fixture/02_initial_load.py      && echo "✓ fixture/02_initial_load.py"
+    - python -m py_compile fixture/03_incremental_load.py  && echo "✓ fixture/03_incremental_load.py"
+    - python -m py_compile fixture/04_verify_fixture.py    && echo "✓ fixture/04_verify_fixture.py"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+
+secret-scan:
+  stage: lint
+  script:
+    - echo "Scanning for accidentally committed secrets..."
+    - |
+      if grep -r "password" services/ --include="*.json" 2>/dev/null | grep -v '"password": ""' | grep -v '"password": null' | grep -v 'FILL_IN' | grep -v '_comment' | grep -v 'service_config_template'; then
+        echo "ERROR: Possible password found in services/ — check .gitignore"
+        exit 1
+      fi
+    - |
+      if grep -rE '"password"\s*:\s*"[^"]{4,}"' fixture/ --include="*.json" 2>/dev/null | grep -v 'FILL_IN'; then
+        echo "ERROR: Possible password found in fixture/ configs"
+        exit 1
+      fi
+    - echo "✓ No secrets found in tracked files"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+
+# ── Integration tests (optional, requires real services) ──────
+#
+# Uncomment and configure if you want CI to run the fixture
+# against real ClickHouse Cloud services. Requires setting
+# CH_GCP_HOST, CH_GCP_PASSWORD, CH_AWS_HOST, CH_AWS_PASSWORD
+# as masked CI/CD variables in GitLab.
+#
+# integration-fixture:
+#   stage: test
+#   script:
+#     - pip install clickhouse-connect --quiet
+#     - export CH_SOURCE_HOST="$CH_GCP_HOST"
+#     - export CH_SOURCE_PASSWORD="$CH_GCP_PASSWORD"
+#     - |
+#       python ch_setup.py --service ci-test \
+#         --from-json fixture/app_db_test_config.json \
+#         --non-interactive
+#     - python ch_migrate.py --service ci-test --dry-run
+#   rules:
+#     - if: '$CI_COMMIT_BRANCH == "main"'
+#   environment: ci

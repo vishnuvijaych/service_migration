@@ -1,0 +1,40 @@
+{
+  "service": "app-db-test",
+  "phase": "setup",
+  "source": {
+    "host": "FILL_IN_GCP_HOST",
+    "port": 8443,
+    "user": "default",
+    "password": "FILL_IN_GCP_PASSWORD",
+    "database": "app_db"
+  },
+  "target": {
+    "host": "FILL_IN_AWS_HOST",
+    "port": 8443,
+    "user": "default",
+    "password": "FILL_IN_AWS_PASSWORD",
+    "database": "app_db"
+  },
+  "migration": {
+    "table_workers": 3,
+    "delta_window_hours": 1,
+    "lag_threshold_sec": 60,
+    "anchor_safety_buffer_hours": 1
+  },
+  "tables": {
+    "events": {
+      "static": false,
+      "delta_column": "created_at"
+    },
+    "users": {
+      "static": false,
+      "delta_column": "created_at"
+    },
+    "config": {
+      "static": true,
+      "delta_column": null
+    }
+  },
+  "anchors": {},
+  "notes": "Test fixture — app_db database"
+}

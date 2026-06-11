@@ -1,0 +1,10 @@
+This directory is intentionally empty in the repository.
+
+At runtime, every ch_migrate.py and ch_validate.py run writes
+a timestamped log file here: <service>_<timestamp>.log
+
+Logs are excluded from git via .gitignore (logs/*.log).
+They exist only on the machine performing the migration.
+
+To find log files for a service:
+    python ch_status.py <service> --logs

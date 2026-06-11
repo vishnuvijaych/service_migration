@@ -1,0 +1,7 @@
+This directory is intentionally empty in the repository.
+
+At runtime, ch_validate.py --save-report writes comparison
+and validation reports here as plain text files.
+
+Reports are excluded from git via .gitignore (reports/*.txt).
+They exist only on the machine performing the migration.

@@ -1,0 +1,15 @@
+This directory is intentionally empty in the repository.
+
+At runtime, ch_setup.py writes one JSON config file per service:
+    services/<service_name>.json
+
+These files contain plaintext passwords and are excluded from
+git via .gitignore (services/*.json). They exist only on the
+machine performing the migration.
+
+To create a config for a new service:
+    python ch_setup.py --service <name>
+
+Or copy services/service_config_template.json, fill in the
+values, and load it:
+    python ch_setup.py --service <name> --from-json my_config.json

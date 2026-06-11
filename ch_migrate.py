@@ -1,0 +1,1045 @@
+#!/usr/bin/env python3
+"""
+ch_migrate.py — Migration runner with phase state machine.
+
+Reads config from services/<service>.json (created by ch_setup.py).
+Every run writes a result snapshot to runs/ and a log to logs/.
+
+Phase flow:
+    setup → phase1_complete → ready_for_cutover → cutover_complete
+
+Usage:
+    python ch_migrate.py --service alpha --dry-run         # always first
+    python ch_migrate.py --service alpha --pre-check       # baseline, no data
+    python ch_migrate.py --service alpha                   # Phase 1
+    python ch_migrate.py --service alpha --truncate-target # Phase 1 re-run
+    python ch_migrate.py --service alpha --phase2          # Phase 2 catch-up
+    python ch_migrate.py --service alpha --phase2 --confirm-dual-write  # non-interactive
+    python ch_migrate.py --service alpha --verify-cutover  # post-cutover checks
+    python ch_migrate.py --service alpha --list-runs       # past runs
+"""
+
+import argparse
+import json
+import logging
+import os
+import signal
+import sys
+import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, asdict
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from typing import Optional
+
+try:
+    import clickhouse_connect
+except ImportError:
+    print("ERROR: pip install clickhouse-connect")
+    sys.exit(1)
+
+# ── Paths — always relative to script location, not CWD (R3-7) ──────────────
+_BASE        = Path(__file__).parent
+SERVICES_DIR = _BASE / "services"
+RUNS_DIR     = _BASE / "runs";  RUNS_DIR.mkdir(exist_ok=True)
+LOGS_DIR     = _BASE / "logs";  LOGS_DIR.mkdir(exist_ok=True)
+
+_REDACT = "[REDACTED]"
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+
+def setup_logging(service: str, run_ts: str) -> Path:
+    log_path = LOGS_DIR / f"{service}_{run_ts}.log"
+    fmt = logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s", datefmt="%H:%M:%S")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.handlers.clear()
+    ch = logging.StreamHandler(sys.stdout)
+    ch.setFormatter(fmt)
+    root.addHandler(ch)
+    fh = logging.FileHandler(log_path)
+    fh.setFormatter(fmt)
+    root.addHandler(fh)
+    return log_path
+
+log = logging.getLogger("ch_migrate")
+
+# ── Data classes ──────────────────────────────────────────────────────────────
+
+@dataclass
+class ConnCfg:
+    host:        str
+    user:        str
+    password:    str
+    database:    str
+    http_port:   int  = 8443   # HTTPS — clickhouse-connect
+    native_port: int  = 9440   # used INSIDE remoteSecure() SQL only
+
+@dataclass
+class TableResult:
+    table:        str
+    status:       str   # ok | failed | skipped | resumed
+    source_rows:  int   = 0
+    target_rows:  int   = 0
+    duration_sec: float = 0.0
+    ddl:          str   = ""
+    error:        str   = ""
+
+# ── SQL helpers ───────────────────────────────────────────────────────────────
+
+def _q(s: str) -> str:
+    """Escape single quotes in identifiers used inside SQL string literals (R4-1)."""
+    return s.replace("'", "''")
+
+# ── Config ────────────────────────────────────────────────────────────────────
+
+def load_cfg(service: str) -> dict:
+    p = SERVICES_DIR / f"{service}.json"
+    if not p.exists():
+        print(f"ERROR: No config for '{service}'. Run: python ch_setup.py --service {service}")
+        sys.exit(1)
+    return json.loads(p.read_text())
+
+def save_cfg(service: str, cfg: dict) -> None:
+    """Atomic write via temp-file rename to avoid corruption on crash (R2-4)."""
+    p   = SERVICES_DIR / f"{service}.json"
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2))
+    os.chmod(tmp, 0o600)
+    tmp.rename(p)
+
+def conn_cfg(cfg: dict, side: str) -> ConnCfg:
+    s = cfg[side]
+    return ConnCfg(
+        host=s["host"], user=s.get("user", "default"),
+        password=s["password"], database=s.get("database", "default"),
+        http_port=s.get("port", 8443),
+    )
+
+def make_client(cc: ConnCfg):
+    """New client every call — clickhouse_connect is NOT thread-safe."""
+    return clickhouse_connect.get_client(
+        host=cc.host, port=cc.http_port, user=cc.user,
+        password=cc.password, secure=True,
+        connect_timeout=30, send_receive_timeout=3600,
+    )
+
+# ── Run persistence ───────────────────────────────────────────────────────────
+
+def save_run(service: str, ts: str, payload: dict) -> Path:
+    p = RUNS_DIR / f"{service}_{ts}.json"
+    p.write_text(json.dumps(payload, indent=2, default=str))
+    log.info(f"Run record → {p}")
+    return p
+
+def list_runs(service: str) -> None:
+    runs = sorted(RUNS_DIR.glob(f"{service}_*.json"), reverse=True)
+    if not runs:
+        print(f"No runs for '{service}'.")
+        return
+    print(f"\n{'File':<52} {'Phase':<25} {'Status':<12} {'Started'}")
+    print("-" * 115)
+    for p in runs:
+        try:
+            r = json.loads(p.read_text())
+            print(f"  {p.name:<50} {r.get('phase','?'):<25} {r.get('status','?'):<12} {r.get('started_at','?')}")
+        except Exception:
+            print(f"  {p.name}  (unreadable)")
+
+# ── ClickHouse query helpers ──────────────────────────────────────────────────
+
+def get_mergetree_tables(client, database: str) -> list[str]:
+    rows = client.query(f"""
+        SELECT name FROM system.tables
+        WHERE database='{_q(database)}' AND engine LIKE '%MergeTree'
+        ORDER BY name
+    """).result_rows
+    return [r[0] for r in rows]
+
+def get_mv_targets(client, database: str) -> set[str]:
+    try:
+        rows = client.query(f"""
+            SELECT DISTINCT arrayJoin(dependencies_table)
+            FROM system.tables
+            WHERE database='{_q(database)}' AND engine='MaterializedView'
+        """).result_rows
+        return {r[0] for r in rows if r[0]}
+    except Exception:
+        return set()
+
+def get_mvs(client, database: str) -> list[tuple]:
+    rows = client.query(f"""
+        SELECT name, create_table_query FROM system.tables
+        WHERE database='{_q(database)}' AND engine='MaterializedView'
+        ORDER BY name
+    """).result_rows
+    return [(r[0], r[1]) for r in rows]
+
+def get_ddl(client, database: str, table: str) -> str:
+    return client.query(f"SHOW CREATE TABLE `{database}`.`{table}`").result_rows[0][0]
+
+def table_exists(client, database: str, table: str) -> bool:
+    return client.query(f"""
+        SELECT count() FROM system.tables
+        WHERE database='{_q(database)}' AND name='{_q(table)}'
+    """).result_rows[0][0] > 0
+
+def exact_count(client, database: str, table: str) -> int:
+    return client.query(f"SELECT count() FROM `{database}`.`{table}`").result_rows[0][0]
+
+def server_lag_seconds(client, database: str, table: str, col: str) -> Optional[int]:
+    """
+    Ask the TARGET SERVER for the lag between max(col) and server now().
+    This avoids operator-machine clock skew vs server clock (R1-1).
+    """
+    try:
+        v = client.query(f"""
+            SELECT dateDiff('second', max({col}), now())
+            FROM `{_q(database)}`.`{_q(table)}`
+        """).result_rows[0][0]
+        return int(v) if v is not None else None
+    except Exception:
+        return None
+
+def max_ts_str(client, database: str, table: str, col: str) -> Optional[str]:
+    """Return max(col) as a string for storing as anchor, or None if table is empty."""
+    try:
+        v = client.query(f"""
+            SELECT max({col}) FROM `{_q(database)}`.`{_q(table)}`
+        """).result_rows[0][0]
+        return str(v) if v else None
+    except Exception:
+        return None
+
+def active_mutations(client, database: str) -> list[dict]:
+    rows = client.query(f"""
+        SELECT table, command, parts_to_do FROM system.mutations
+        WHERE database='{_q(database)}' AND is_done=0
+    """).result_rows
+    return [{"table": r[0], "command": r[1], "parts_to_do": r[2]} for r in rows]
+
+def new_tables_since_anchors(client, database: str, anchors: dict, tbl_cfg: dict) -> list[str]:
+    """
+    Return tables on source that are NOT in anchors and NOT static (R2-6).
+    These were created after Phase 1 and won't be caught by Phase 2.
+    """
+    current = set(get_mergetree_tables(client, database))
+    anchored = set(anchors.keys())
+    static   = {t for t, tc in tbl_cfg.items() if tc.get("static")}
+    return sorted(current - anchored - static)
+
+# ── Guard ─────────────────────────────────────────────────────────────────────
+
+def guard_swap(src: ConnCfg, tgt: ConnCfg, confirm_flag: bool = False) -> None:
+    """Detect swapped source/target. Also catch identical hosts (R4-3)."""
+    if src.host == tgt.host and src.database == tgt.database:
+        log.error("ABORT: source and target appear to be the same service. Check config.")
+        sys.exit(1)
+
+    src_gcp = "gcp" in src.host.lower()
+    tgt_aws = "aws" in tgt.host.lower()
+    src_aws = "aws" in src.host.lower()
+    tgt_gcp = "gcp" in tgt.host.lower()
+
+    if src_aws and tgt_gcp:
+        log.error("ABORT: source host contains 'aws' and target 'gcp' — looks inverted.")
+        sys.exit(1)
+
+    if not src_gcp and not tgt_aws:
+        log.warning(f"Cannot confirm source=GCP / target=AWS from hostnames.")
+        log.warning(f"  source={src.host}  target={tgt.host}")
+        if confirm_flag:
+            log.info("  --confirm-dual-write passed — proceeding.")
+            return
+        ans = input("    Continue anyway? (yes/no): ").strip().lower()
+        if ans != "yes":
+            sys.exit(0)
+
+# ── Progress heartbeat ────────────────────────────────────────────────────────
+
+class HeartbeatLogger:
+    """
+    Logs 'still running' every interval_sec so the operator knows long
+    transfers haven't hung (R3-2).
+    """
+    def __init__(self, interval_sec: int = 60):
+        self._interval = interval_sec
+        self._stop     = threading.Event()
+        self._thread   = None
+        self._start    = time.time()
+
+    def start(self, label: str):
+        self._label = label
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+
+    def _run(self):
+        while not self._stop.wait(self._interval):
+            elapsed = int(time.time() - self._start)
+            log.info(f"  ⏳  {self._label} — still running  ({elapsed}s elapsed)")
+
+# ── Pre-checks ────────────────────────────────────────────────────────────────
+
+def run_pre_check(service: str, src: ConnCfg, cfg: dict) -> dict:
+    log.info("\n[Pre-check] Collecting source baseline...")
+    client   = make_client(src)
+    database = src.database
+    tables   = get_mergetree_tables(client, database)
+    tbl_cfg  = cfg.get("tables", {})
+
+    baseline = {
+        "collected_at":  datetime.now(timezone.utc).isoformat(),
+        "database":      database,
+        "tables":        tables,
+        "row_counts":    {},
+        "max_ts":        {},
+        "static_tables": [],
+        "velocity":      [],
+        "mutations":     [],
+    }
+
+    for t in tables:
+        try:
+            cnt = exact_count(client, database, t)
+            baseline["row_counts"][t] = cnt
+            log.info(f"  {t:<40} {cnt:>14,} rows")
+        except Exception as e:
+            baseline["row_counts"][t] = f"ERROR: {e}"
+            log.warning(f"  {t:<40} count ERROR: {e}")
+
+        tc = tbl_cfg.get(t, {})
+        if tc.get("static"):
+            baseline["static_tables"].append(t)
+            log.info(f"  {t:<40} STATIC")
+        else:
+            dc = tc.get("delta_column")
+            if dc:
+                mts = max_ts_str(client, database, t, dc)
+                baseline["max_ts"][t] = mts
+                log.info(f"  {t:<40} max({dc}) = {mts}")
+
+    try:
+        rows = client.query(f"""
+            SELECT table, sum(rows_written) rw
+            FROM system.part_log
+            WHERE database='{_q(database)}'
+              AND event_time >= now() - INTERVAL 1 HOUR
+              AND event_type='NewPart'
+            GROUP BY table ORDER BY rw DESC LIMIT 10
+        """).result_rows
+        baseline["velocity"] = [{"table": r[0], "rows_per_hour": r[1]} for r in rows]
+    except Exception:
+        pass
+
+    muts = active_mutations(client, database)
+    baseline["mutations"] = muts
+    if muts:
+        log.warning(f"  ⚠  {len(muts)} active mutation(s) — must be 0 before migrating")
+        for m in muts:
+            log.warning(f"     {m['table']}: {m['command'][:80]}")
+    else:
+        log.info("  ✓  No active mutations")
+
+    return baseline
+
+# ── Table migration worker ────────────────────────────────────────────────────
+
+def migrate_table_worker(
+    src:          ConnCfg,
+    tgt:          ConnCfg,
+    database:     str,
+    table:        str,
+    delta_col:    Optional[str],
+    delta_from:   Optional[str],
+    delta_to:     Optional[str],
+    is_static:    bool,
+    truncate:     bool,
+    dry_run:      bool,
+    resume_count: int = -1,
+) -> TableResult:
+
+    start = time.time()
+    delta = bool(delta_col and delta_from and not is_static)
+
+    def where() -> str:
+        if not delta:
+            return ""
+        clauses = [f"{delta_col} >= '{delta_from}'"]
+        if delta_to:
+            clauses.append(f"{delta_col} < '{delta_to}'")
+        return "WHERE " + " AND ".join(clauses)
+
+    def sql_log(w):
+        return (f"INSERT INTO `{database}`.`{table}`\n"
+                f"SELECT * FROM remoteSecure(\n"
+                f"    '{src.host}:{src.native_port}',\n"
+                f"    '{database}', '{table}',\n"
+                f"    '{src.user}', '{_REDACT}'\n)\n{w}")
+
+    def sql_exec(w):
+        return (f"INSERT INTO `{database}`.`{table}`\n"
+                f"SELECT * FROM remoteSecure(\n"
+                f"    '{src.host}:{src.native_port}',\n"
+                f"    '{database}', '{table}',\n"
+                f"    '{src.user}', '{src.password}'\n)\n{w}")
+
+    w = where()
+
+    if dry_run:
+        log.info(f"  [DRY-RUN] {table}  {'(static)' if is_static else ''}")
+        log.info(f"    {sql_log(w)[:200]}...")
+        return TableResult(table=table, status="skipped")
+
+    ddl_str = ""
+    try:
+        tgt_client = make_client(tgt)
+        src_client = make_client(src)
+
+        # ── Resume check (R1-2) ──────────────────────────────────────────────
+        # Compare tgt count vs a FRESH source count, not the pre-check baseline.
+        # Pre-check count was recorded before Phase 1 started; source may not
+        # have changed but that doesn't mean target was populated.
+        if resume_count >= 0 and not truncate and not delta:
+            tgt_cnt = exact_count(tgt_client, database, table)
+            if tgt_cnt > 0:
+                # Take a fresh source count NOW to confirm parity
+                fresh_src_cnt = exact_count(src_client, database, table)
+                if tgt_cnt == fresh_src_cnt:
+                    log.info(f"  ~  {table}  RESUME SKIP — target has {tgt_cnt:,} rows == fresh source count")
+                    return TableResult(table=table, status="resumed",
+                                       source_rows=fresh_src_cnt, target_rows=tgt_cnt,
+                                       duration_sec=time.time()-start)
+                elif tgt_cnt > 0:
+                    # Partial insert detected — truncate before retry (R2-2)
+                    log.warning(f"  ⚠  {table}  partial insert detected: "
+                                f"tgt={tgt_cnt:,} vs src={fresh_src_cnt:,} — "
+                                f"truncating target table before retry")
+                    tgt_client.command(f"TRUNCATE TABLE `{database}`.`{table}`")
+
+        if truncate:
+            tgt_client.command(f"TRUNCATE TABLE `{database}`.`{table}`")
+            log.info(f"  [TRUNCATE] {table}")
+
+        # Capture DDL for audit trail (R1-6)
+        try:
+            ddl_str = get_ddl(src_client, database, table)
+        except Exception:
+            pass
+
+        tgt_client.command(sql_exec(w))
+        duration = time.time() - start
+
+        src_cnt = exact_count(src_client, database, table)
+        tgt_cnt = exact_count(tgt_client, database, table)
+        return TableResult(table=table, status="ok",
+                           source_rows=src_cnt, target_rows=tgt_cnt,
+                           duration_sec=duration, ddl=ddl_str)
+
+    except Exception as e:
+        # On failure in Phase 1: truncate target so re-run starts clean (R2-2)
+        if not delta:
+            try:
+                tgt_client = make_client(tgt)
+                tgt_client.command(f"TRUNCATE TABLE `{database}`.`{table}`")
+                log.warning(f"  [AUTO-TRUNCATE] {table} — cleaned up after failure, safe to re-run")
+            except Exception:
+                pass
+        return TableResult(table=table, status="failed",
+                           duration_sec=time.time()-start, error=str(e), ddl=ddl_str)
+
+# ── Phase 1 ────────────────────────────────────────────────────────────────────
+
+def phase1(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
+           truncate: bool, dry_run: bool, skip_validation: bool,
+           confirm: bool = False) -> dict:
+
+    ts       = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    database = src.database
+    tbl_cfg  = cfg.get("tables", {})
+    workers  = cfg["migration"].get("table_workers", 5)
+
+    log_path = setup_logging(service, ts)
+    log.info("=" * 60)
+    log.info(f"  PHASE 1 — Historical migration")
+    log.info(f"  Service  : {service}")
+    log.info(f"  Source   : {src.host}  [{database}]")
+    log.info(f"  Target   : {tgt.host}  [{tgt.database}]")
+    log.info(f"  Workers  : {workers}")
+    log.info(f"  Log      : {log_path}")
+    if dry_run:  log.info("  Mode     : DRY RUN")
+    if truncate: log.info("  Mode     : TRUNCATE TARGET before each table")
+    log.info("=" * 60)
+
+    guard_swap(src, tgt, confirm)
+
+    run = {
+        "service": service, "phase": "phase1_historical",
+        "started_at": ts, "finished_at": None, "status": "running",
+        "dry_run": dry_run, "source_host": src.host, "target_host": tgt.host,
+        "database": database, "log_file": str(log_path),
+        "pre_check": None, "anchors": {}, "tables": [], "mvs": [],
+        "validation": [], "summary": {}, "errors": [],
+    }
+
+    src_client = make_client(src)
+    tgt_client = make_client(tgt)
+
+    # Pre-checks
+    pre = run_pre_check(service, src, cfg)
+    run["pre_check"] = pre
+
+    if pre["mutations"] and not dry_run:
+        log.error("Active mutations found. Resolve before migrating.")
+        run["status"] = "aborted_mutations"
+        save_run(service, ts, run)
+        sys.exit(1)
+
+    # ── Record anchors IMMEDIATELY and save to config (R2-1) ─────────────────
+    # Anchors are written to config NOW, before any data moves.
+    # If Phase 1 fails, Phase 2 can still find the anchors.
+    log.info("\n[Anchors] Recording source max timestamps...")
+    anchors = {}
+    mig     = cfg.get("migration", {})
+    buffer_h = mig.get("anchor_safety_buffer_hours", 1)  # R1-4: apply buffer
+
+    for t, tc in tbl_cfg.items():
+        if tc.get("static"):
+            continue
+        dc = tc.get("delta_column")
+        if not dc:
+            continue
+        raw = max_ts_str(src_client, database, t, dc)
+        if raw is None:
+            # Empty table — use epoch as anchor so Phase 2 doesn't skip it (R1-7)
+            log.warning(f"  {t:<40} empty table — anchor set to epoch (will catch all future rows)")
+            raw = "1970-01-01 00:00:00"
+        anchors[t] = {"delta_column": dc, "anchor_ts": raw,
+                      "buffer_hours": buffer_h}
+        log.info(f"  {t:<40} anchor = {raw}  (buffer={buffer_h}h)")
+
+    run["anchors"] = anchors
+
+    # Save anchors to config immediately (R2-1) — before any data moves
+    if not dry_run:
+        cfg["anchors"] = anchors
+        save_cfg(service, cfg)
+        log.info(f"  Anchors saved to config.")
+
+    # Ensure target DB
+    if not dry_run:
+        tgt_client.command(f"CREATE DATABASE IF NOT EXISTS `{_q(database)}`")
+
+    # DDL
+    log.info("\n[Step 1] DDL replication...")
+    tables     = get_mergetree_tables(src_client, database)
+    mv_targets = get_mv_targets(src_client, database)
+
+    for table in tables:
+        ddl = get_ddl(src_client, database, table)
+        if table_exists(tgt_client, database, table):
+            log.info(f"  [SKIP DDL] {table} — already exists")
+            continue
+        if not dry_run:
+            tgt_client.command(ddl)
+            log.info(f"  [CREATE] {table}")
+        else:
+            log.info(f"  [DRY-RUN CREATE] {table}")
+
+    # Data migration with heartbeat (R3-2)
+    log.info(f"\n[Step 2] Data migration ({len(tables)} tables, {workers} workers)...")
+    heartbeat  = HeartbeatLogger(interval_sec=60)
+    heartbeat.start(f"Phase 1 data migration for {service}")
+
+    pre_counts = pre.get("row_counts", {})
+    results: list[TableResult] = []
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {
+                ex.submit(
+                    migrate_table_worker,
+                    src, tgt, database, t,
+                    None, None, None,
+                    tbl_cfg.get(t, {}).get("static", False),
+                    truncate, dry_run,
+                    pre_counts.get(t, -1) if not truncate else -1,
+                ): t for t in tables
+            }
+            for future in as_completed(futures):
+                t = futures[future]
+                try:
+                    r = future.result()
+                    results.append(r)
+                    if r.status == "ok":
+                        log.info(f"  ✓  {t:<40} {r.target_rows:>12,} rows  ({r.duration_sec:.1f}s)")
+                    elif r.status in ("skipped", "resumed"):
+                        log.info(f"  ~  {t:<40} {r.status}")
+                    else:
+                        log.error(f"  ✗  {t:<40} FAILED: {r.error}")
+                except Exception as e:
+                    results.append(TableResult(table=t, status="failed", error=str(e)))
+                    log.error(f"  ✗  {t}  EXCEPTION: {e}")
+    finally:
+        heartbeat.stop()
+
+    run["tables"] = [asdict(r) for r in results]
+
+    # MVs
+    mvs = get_mvs(src_client, database)
+    if mvs:
+        log.info(f"\n[Step 3] Materialized views ({len(mvs)})...")
+        for mv_name, mv_ddl in mvs:
+            if table_exists(tgt_client, database, mv_name):
+                log.info(f"  [SKIP MV] {mv_name}")
+                continue
+            if not dry_run:
+                tgt_client.command(mv_ddl)
+                log.info(f"  [CREATE MV] {mv_name}")
+            else:
+                log.info(f"  [DRY-RUN MV] {mv_name}")
+        run["mvs"] = [{"name": n, "ddl": d} for n, d in mvs]
+
+    # Validation — flag live-table deltas as warnings, not hard failures (R1-5)
+    val_results = []
+    if not skip_validation and not dry_run:
+        log.info("\n[Step 4] Validation...")
+        live_tables = {t for t, tc in tbl_cfg.items() if not tc.get("static") and tc.get("delta_column")}
+        for t in tables:
+            src_cnt = exact_count(src_client, database, t)
+            tgt_cnt = exact_count(tgt_client, database, t)
+            delta_v = tgt_cnt - src_cnt
+            is_live = t in live_tables
+            # Live tables may have grown since transfer — treat small delta as warning
+            hard_fail = not is_live and delta_v != 0
+            warn_only = is_live and delta_v != 0
+            status = "ok" if delta_v == 0 else ("warning" if warn_only else "failed")
+            vr = {"table": t, "source": src_cnt, "target": tgt_cnt,
+                  "delta": delta_v, "is_live": is_live, "status": status}
+            val_results.append(vr)
+            if status == "ok":
+                log.info(f"  ✓  {t:<40} {src_cnt:,}")
+            elif status == "warning":
+                log.warning(f"  ⚠  {t:<40} src={src_cnt:,}  tgt={tgt_cnt:,}  Δ={delta_v:+,}  (live — expected)")
+            else:
+                log.error(f"  ✗  {t:<40} src={src_cnt:,}  tgt={tgt_cnt:,}  Δ={delta_v:+,}")
+        run["validation"] = val_results
+
+    # Summary
+    ok_c   = sum(1 for r in results if r.status in ("ok", "resumed"))
+    fail_c = sum(1 for r in results if r.status == "failed")
+    failed_names = [r.table for r in results if r.status == "failed"]  # R3-3
+    vfail  = sum(1 for v in val_results if v["status"] == "failed")
+
+    run["summary"] = {"ok": ok_c, "failed": fail_c, "validation_fail": vfail,
+                      "failed_tables": failed_names}
+    run["finished_at"] = datetime.now(timezone.utc).isoformat()
+    run["status"]      = "failed" if (fail_c > 0 or vfail > 0) else "ok"
+
+    log.info("\n" + "=" * 60)
+    log.info(f"  Tables ok:          {ok_c}")
+    log.info(f"  Tables failed:      {fail_c}")
+    if failed_names:
+        for n in failed_names:
+            log.error(f"    ✗  {n}")
+    log.info(f"  Validation failed:  {vfail}")
+    log.info("=" * 60)
+
+    save_run(service, ts, run)
+
+    if not dry_run and run["status"] == "ok":
+        cfg["phase"] = "phase1_complete"
+        save_cfg(service, cfg)
+        log.info(f"\n  Phase 1 complete. Phase → phase1_complete")
+        log.info(f"  Anchors already saved.")
+        log.info(f"\n  Next steps:")
+        log.info(f"    1. Enable dual-write in your application")
+        log.info(f"    2. python ch_migrate.py --service {service} --phase2")
+    elif run["status"] == "failed":
+        log.error("\n  Phase 1 FAILED.")
+        if failed_names:
+            log.error(f"  Failed tables: {failed_names}")
+        log.error(f"  Tables were auto-truncated on failure — safe to re-run as-is.")
+        log.error(f"  For a full clean restart: add --truncate-target")
+        sys.exit(1)
+
+    return run
+
+# ── Phase 2 ────────────────────────────────────────────────────────────────────
+
+def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
+           dry_run: bool, confirm: bool = False) -> dict:
+
+    anchors  = cfg.get("anchors", {})
+    tbl_cfg  = cfg.get("tables",  {})
+    mig      = cfg.get("migration", {})
+    database = src.database
+
+    window_h  = mig.get("delta_window_hours",  1)
+    threshold = mig.get("lag_threshold_sec",  60)
+    workers   = mig.get("table_workers",       5)
+    buffer_h  = mig.get("anchor_safety_buffer_hours", 1)  # R1-4
+
+    if not anchors:
+        log.error("No anchors found. Run Phase 1 first.")
+        sys.exit(1)
+
+    ts       = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    log_path = setup_logging(service, ts)
+
+    log.info("=" * 60)
+    log.info(f"  PHASE 2 — Delta catch-up")
+    log.info(f"  Service       : {service}")
+    log.info(f"  Source        : {src.host}  [{database}]")
+    log.info(f"  Target        : {tgt.host}  [{tgt.database}]")
+    log.info(f"  Window size   : {window_h}h")
+    log.info(f"  Lag threshold : {threshold}s")
+    log.info(f"  Anchor buffer : {buffer_h}h")
+    log.info(f"  Workers       : {workers}")
+    log.info(f"  Log           : {log_path}")
+    if dry_run: log.info("  Mode          : DRY RUN")
+    log.info("=" * 60)
+
+    guard_swap(src, tgt, confirm)
+
+    # Dual-write confirmation — accept --confirm-dual-write flag for non-interactive use (R3-1)
+    if not dry_run and not confirm:
+        print("\n  ⚠  Dual-write must be active before running Phase 2.")
+        print("     Data written to GCP between Phase 1 and now must flow to BOTH services.")
+        print("     Pass --confirm-dual-write to skip this prompt (for scripted/tmux use).")
+        ans = input("     Dual-write is active? (yes/no): ").strip().lower()
+        if ans != "yes":
+            print("  Aborted. Enable dual-write before running Phase 2.")
+            sys.exit(0)
+    elif confirm:
+        log.info("  --confirm-dual-write passed — skipping interactive prompt.")
+
+    # Warn on new tables created after Phase 1 (R2-6)
+    src_client = make_client(src)
+    tgt_client = make_client(tgt)
+    mv_targets = get_mv_targets(src_client, database)
+    new_tbls   = new_tables_since_anchors(src_client, database, anchors, tbl_cfg)
+    if new_tbls:
+        log.warning(f"  ⚠  New tables on source since Phase 1 (not in anchors): {new_tbls}")
+        log.warning(f"     These tables exist on source but NOT on target. Run ch_validate.py after cutover.")
+
+    run = {
+        "service": service, "phase": "phase2_delta",
+        "started_at": ts, "finished_at": None, "status": "running",
+        "dry_run": dry_run, "source_host": src.host, "target_host": tgt.host,
+        "database": database, "log_file": str(log_path),
+        "passes": [], "window_positions": {}, "summary": {},
+    }
+
+    # Build per-table window positions, applying anchor safety buffer (R1-4, R1-7)
+    static_tables = [t for t, tc in tbl_cfg.items() if tc.get("static")]
+    if static_tables:
+        log.info(f"\n  Static tables (skipped): {static_tables}")
+
+    table_positions = {}
+    for t, anchor_info in anchors.items():
+        if tbl_cfg.get(t, {}).get("static"):
+            continue
+        raw = anchor_info.get("anchor_ts", "1970-01-01 00:00:00")
+        dc  = anchor_info["delta_column"]
+        try:
+            anchor_dt = datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S")
+            # Apply safety buffer — start catch-up buffer_h hours before anchor
+            window_start = anchor_dt - timedelta(hours=buffer_h)
+            table_positions[t] = {
+                "delta_column": dc,
+                "window_from":  window_start,
+            }
+            log.info(f"  {t:<40} from {window_start.strftime('%Y-%m-%d %H:%M:%S')}  (anchor={raw}, buffer={buffer_h}h)")
+        except Exception as e:
+            log.warning(f"  Cannot parse anchor for {t}: {e} — skipping")
+
+    if not table_positions:
+        log.error("No tables with parseable anchors. Cannot run Phase 2.")
+        sys.exit(1)
+
+    MAX_PASSES = 200
+    total_pass = 0
+
+    # ── KeyboardInterrupt handler — save state before exit (R2-3) ───────────
+    interrupted = threading.Event()
+
+    def _handle_interrupt(sig, frame):
+        log.warning("\n  Interrupted. Saving run state before exit...")
+        interrupted.set()
+
+    signal.signal(signal.SIGINT, _handle_interrupt)
+    signal.signal(signal.SIGTERM, _handle_interrupt)
+
+    try:
+        while total_pass < MAX_PASSES and not interrupted.is_set():
+            total_pass += 1
+
+            # ── Lag check — executed ON target server (R1-1) ─────────────────
+            lags = {}
+            for t, pos in table_positions.items():
+                dc  = pos["delta_column"]
+                lag = server_lag_seconds(tgt_client, database, t, dc)
+                lags[t] = lag if lag is not None else 9999
+                log.info(f"  {t:<40} lag={lags[t]}s")
+
+            max_lag = max(lags.values()) if lags else 0
+            log.info(f"\n[Pass {total_pass}]  max_lag={max_lag:.0f}s  threshold={threshold}s")
+
+            if max_lag <= threshold:
+                log.info(f"  ✓  All tables within threshold. Phase 2 complete.")
+                break
+
+            pass_results = []
+
+            # ── Parallel table workers for Phase 2 (R1-3) ───────────────────
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+
+            phase2_tasks = []
+            for t, pos in list(table_positions.items()):
+                if t in mv_targets:
+                    log.info(f"  ~  {t}  MV target — skipped")
+                    continue
+                dc          = pos["delta_column"]
+                window_from = pos["window_from"]
+                window_to   = window_from + timedelta(hours=window_h)
+                cap         = now_utc - timedelta(seconds=30)
+                if window_to > cap:
+                    window_to = cap
+                if window_from >= window_to:
+                    log.info(f"  ~  {t}  caught up to present")
+                    continue
+                wf_str = window_from.strftime("%Y-%m-%d %H:%M:%S")
+                wt_str = window_to.strftime("%Y-%m-%d %H:%M:%S")
+                phase2_tasks.append((t, dc, wf_str, wt_str, window_to))
+
+            if not dry_run and phase2_tasks:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    futures2 = {
+                        ex.submit(
+                            migrate_table_worker,
+                            src, tgt, database, t,
+                            dc, wf_str, wt_str,
+                            False, False, False,
+                        ): (t, window_to)
+                        for t, dc, wf_str, wt_str, window_to in phase2_tasks
+                    }
+                    for future in as_completed(futures2):
+                        t, window_to = futures2[future]
+                        try:
+                            r = future.result()
+                            pass_results.append(asdict(r))
+                            if r.status == "ok":
+                                log.info(f"  ✓  {t:<35} {r.target_rows:,} rows  ({r.duration_sec:.1f}s)")
+                            else:
+                                log.error(f"  ✗  {t}  {r.error}")
+                            # Advance window only after worker finishes
+                            table_positions[t]["window_from"] = window_to
+                        except Exception as e:
+                            log.error(f"  ✗  {t}  EXCEPTION: {e}")
+            elif dry_run:
+                for t, dc, wf_str, wt_str, window_to in phase2_tasks:
+                    log.info(f"  [DRY-RUN] {t}  [{wf_str} → {wt_str}]")
+                    table_positions[t]["window_from"] = window_to
+
+            # Save window positions after every pass (R2-3 / R3-6)
+            run["window_positions"] = {
+                t: {"delta_column": pos["delta_column"],
+                    "window_from": pos["window_from"].strftime("%Y-%m-%d %H:%M:%S")}
+                for t, pos in table_positions.items()
+            }
+            run["passes"].append({
+                "pass": total_pass, "max_lag_sec": max_lag,
+                "tables": pass_results,
+            })
+            save_run(service, ts, run)  # checkpoint after every pass (R2-3)
+
+            if dry_run:
+                log.info("  (dry-run — stopping after 1 pass)")
+                break
+
+            if not interrupted.is_set():
+                log.info(f"  Sleeping 30s...")
+                time.sleep(30)
+
+    finally:
+        # Save final state regardless of how we exit (R2-3)
+        run["finished_at"] = datetime.now(timezone.utc).isoformat()
+        if interrupted.is_set():
+            run["status"] = "interrupted"
+            log.warning("  Phase 2 interrupted. Window positions saved.")
+            log.warning(f"  Re-run Phase 2 to resume — windows will advance from where they left off.")
+        elif total_pass >= MAX_PASSES:
+            run["status"] = "failed"
+            log.error(f"  Max passes ({MAX_PASSES}) reached without closing lag.")
+        else:
+            run["status"] = "ok"
+            run["summary"] = {"total_passes": total_pass, "final_max_lag_sec": max_lag}
+
+        save_run(service, ts, run)
+        signal.signal(signal.SIGINT,  signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    if run["status"] == "ok" and not dry_run:
+        cfg["phase"] = "ready_for_cutover"
+        save_cfg(service, cfg)
+        log.info(f"\n  Phase 2 complete. Phase → ready_for_cutover")
+        log.info(f"\n  Next:")
+        log.info(f"    python ch_validate.py --service {service}")
+        log.info(f"    (switch writes to AWS)")
+        log.info(f"    python ch_migrate.py --service {service} --verify-cutover")
+    elif run["status"] == "failed":
+        sys.exit(1)
+
+    return run
+
+# ── Cutover verification ───────────────────────────────────────────────────────
+
+def verify_cutover(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict) -> None:
+    tbl_cfg  = cfg.get("tables", {})
+    database = src.database
+    ts       = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    log_path = setup_logging(service, ts)
+
+    log.info("=" * 60)
+    log.info(f"  CUTOVER VERIFICATION  —  {service}")
+    log.info("=" * 60)
+
+    src_client = make_client(src)
+    tgt_client = make_client(tgt)
+    tables     = get_mergetree_tables(src_client, database)
+    issues     = []
+
+    log.info("\n[1] Target receiving new writes? (last 5 min)")
+    for t, tc in tbl_cfg.items():
+        dc = tc.get("delta_column")
+        if not dc or tc.get("static"):
+            continue
+        try:
+            rows_5m, latest = tgt_client.query(f"""
+                SELECT count(), max({dc}) FROM `{_q(database)}`.`{_q(t)}`
+                WHERE {dc} >= now() - INTERVAL 5 MINUTE
+            """).result_rows[0]
+            rate = rows_5m / 5.0
+            if rows_5m > 0:
+                log.info(f"  ✓  {t}  {rows_5m:,} rows / 5min  ({rate:.1f}/min)")
+            else:
+                log.warning(f"  ⚠  {t}  0 rows in last 5min — target may not be receiving writes yet")
+                issues.append(f"{t}: 0 rows on target in last 5 min")
+        except Exception as e:
+            log.warning(f"  ?  {t}: {e}")
+
+    log.info("\n[2] Source frozen?")
+    for t, tc in tbl_cfg.items():
+        dc = tc.get("delta_column")
+        if not dc or tc.get("static"):
+            continue
+        lag = server_lag_seconds(src_client, database, t, dc)
+        if lag is not None and lag > 120:
+            log.info(f"  ✓  {t}  frozen — {lag}s since last write")
+        elif lag is not None:
+            log.warning(f"  ⚠  {t}  {lag}s lag — source may still be active")
+            issues.append(f"{t}: source still receiving writes ({lag}s)")
+
+    log.info("\n[3] Row count parity")
+    for t in tables:
+        try:
+            sc = exact_count(src_client, database, t)
+            tc2 = exact_count(tgt_client, database, t)
+            d   = tc2 - sc
+            pct = abs(d) / max(sc, 1) * 100
+            if pct < 0.01:
+                log.info(f"  ✓  {t:<40} {sc:,}")
+            else:
+                log.warning(f"  ⚠  {t:<40} src={sc:,} tgt={tc2:,} Δ={d:+,} ({pct:.2f}%)")
+                issues.append(f"{t}: row count delta {pct:.2f}%")
+        except Exception as e:
+            log.warning(f"  ?  {t}: {e}")
+
+    # Save cutover verification run record (R2-5)
+    cutover_run = {
+        "service": service, "phase": "cutover_verification",
+        "started_at": ts, "finished_at": datetime.now(timezone.utc).isoformat(),
+        "source_host": src.host, "target_host": tgt.host,
+        "database": database, "log_file": str(log_path),
+        "issues": issues,
+        "status": "ok" if not issues else "failed",
+    }
+    save_run(service, ts, cutover_run)
+
+    log.info("\n" + "=" * 60)
+    if issues:
+        log.warning(f"  {len(issues)} issue(s):")
+        for i in issues:
+            log.warning(f"    • {i}")
+    else:
+        log.info("  ✓  All cutover checks passed")
+        cfg["phase"] = "cutover_complete"
+        save_cfg(service, cfg)
+        log.info(f"  Phase → cutover_complete")
+    log.info("=" * 60)
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+
+def main():
+    p = argparse.ArgumentParser(
+        description="ClickHouse GCP→AWS migration runner",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    p.add_argument("--service",            required=True)
+    p.add_argument("--phase2",             action="store_true")
+    p.add_argument("--pre-check",          action="store_true")
+    p.add_argument("--verify-cutover",     action="store_true")
+    p.add_argument("--truncate-target",    action="store_true")
+    p.add_argument("--skip-validation",    action="store_true")
+    p.add_argument("--dry-run",            action="store_true")
+    p.add_argument("--verbose",            action="store_true")
+    p.add_argument("--list-runs",          action="store_true")
+    p.add_argument("--confirm-dual-write", action="store_true",
+                   help="Skip the interactive dual-write prompt (for tmux/nohup use)")
+    args = p.parse_args()
+
+    if args.verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
+
+    if args.list_runs:
+        list_runs(args.service)
+        return
+
+    cfg = load_cfg(args.service)
+    src = conn_cfg(cfg, "source")
+    tgt = conn_cfg(cfg, "target")
+
+    if args.pre_check:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        setup_logging(args.service, ts)
+        pre = run_pre_check(args.service, src, cfg)
+        save_run(args.service, ts, {"phase": "pre_check_only", "pre_check": pre,
+                                    "started_at": ts, "status": "ok"})
+        return
+
+    if args.verify_cutover:
+        verify_cutover(args.service, src, tgt, cfg)
+        return
+
+    if args.phase2:
+        phase2(args.service, src, tgt, cfg,
+               dry_run=args.dry_run,
+               confirm=args.confirm_dual_write)
+        return
+
+    phase1(args.service, src, tgt, cfg,
+           truncate=args.truncate_target,
+           dry_run=args.dry_run,
+           skip_validation=args.skip_validation,
+           confirm=args.confirm_dual_write)
+
+if __name__ == "__main__":
+    main()

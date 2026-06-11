@@ -1,0 +1,91 @@
+# ============================================================
+# ClickHouse GCP → AWS Migration Toolkit — .gitignore
+# ============================================================
+
+# ── Service configs — NEVER commit these ────────────────────
+# They contain plaintext passwords.
+# Use services/service_config_template.json as the starting
+# point. Fill it in locally. Keep it here, not in git.
+services/*.json
+
+# Atomic-write temp files (created by save_cfg())
+services/*.json.tmp
+
+# ── Runtime output — local only ─────────────────────────────
+# Run results contain host metadata and row counts.
+# Logs may contain connection error details.
+runs/*.json
+logs/*.log
+reports/*.txt
+
+# ── Python ──────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.installed.cfg
+lib/
+lib64/
+parts/
+var/
+sdist/
+wheels/
+pip-wheel-metadata/
+
+# ── Virtual environments ─────────────────────────────────────
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# ── Local secrets and env files ──────────────────────────────
+.env.local
+.env.*.local
+*.env
+secrets.json
+credentials.json
+
+# ── OS ───────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# ── Editors ──────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+*.sublime-project
+*.sublime-workspace
+
+# ── Jupyter ──────────────────────────────────────────────────
+.ipynb_checkpoints
+
+# ── Coverage ─────────────────────────────────────────────────
+htmlcov/
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+.hypothesis/

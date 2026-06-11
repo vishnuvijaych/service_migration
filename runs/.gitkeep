@@ -1,0 +1,13 @@
+This directory is intentionally empty in the repository.
+
+At runtime, ch_migrate.py writes run result JSON files here.
+Each file is named <service>_<timestamp>.json and contains the
+complete record of a migration run including pre-check baseline,
+table results, validation, and phase summary.
+
+These files are excluded from git via .gitignore (runs/*.json).
+They exist only on the machine performing the migration.
+
+To review past runs:
+    python ch_migrate.py --service <name> --list-runs
+    python ch_validate.py --service <name> --diff-last

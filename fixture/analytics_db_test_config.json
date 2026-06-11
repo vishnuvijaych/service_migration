@@ -1,0 +1,40 @@
+{
+  "service": "analytics-db-test",
+  "phase": "setup",
+  "source": {
+    "host": "FILL_IN_GCP_HOST",
+    "port": 8443,
+    "user": "default",
+    "password": "FILL_IN_GCP_PASSWORD",
+    "database": "analytics_db"
+  },
+  "target": {
+    "host": "FILL_IN_AWS_HOST",
+    "port": 8443,
+    "user": "default",
+    "password": "FILL_IN_AWS_PASSWORD",
+    "database": "analytics_db"
+  },
+  "migration": {
+    "table_workers": 3,
+    "delta_window_hours": 1,
+    "lag_threshold_sec": 60,
+    "anchor_safety_buffer_hours": 1
+  },
+  "tables": {
+    "pageviews": {
+      "static": false,
+      "delta_column": "created_at"
+    },
+    "sessions": {
+      "static": false,
+      "delta_column": "started_at"
+    },
+    "dimensions": {
+      "static": true,
+      "delta_column": null
+    }
+  },
+  "anchors": {},
+  "notes": "Test fixture — analytics_db. Note: sessions uses 'started_at' not 'created_at' — tests per-table delta_column config."
+}
