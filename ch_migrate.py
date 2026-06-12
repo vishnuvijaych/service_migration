@@ -188,6 +188,22 @@ def table_exists(client, database: str, table: str) -> bool:
 def exact_count(client, database: str, table: str) -> int:
     return client.query(f"SELECT count() FROM `{database}`.`{table}`").result_rows[0][0]
 
+def is_replacing(client, database: str, table: str) -> bool:
+    """
+    True if the target table engine is a ReplacingMergeTree variant — those
+    collapse re-inserted duplicate rows on merge, so Phase 2 window overlap is
+    self-healing. Plain MergeTree cannot, so its windows must be made idempotent
+    (delete-before-insert). Defaults to False (assume dedup needed) on error.
+    """
+    try:
+        eng = client.query(
+            f"SELECT engine FROM system.tables "
+            f"WHERE database='{_q(database)}' AND name='{_q(table)}'"
+        ).result_rows[0][0]
+        return "Replacing" in eng
+    except Exception:
+        return False
+
 def server_lag_seconds(client, database: str, table: str, col: str) -> Optional[int]:
     """
     Ask the TARGET SERVER for the lag between max(col) and server now().
@@ -362,7 +378,8 @@ def migrate_table_worker(
     is_static:    bool,
     truncate:     bool,
     dry_run:      bool,
-    resume_count: int = -1,
+    resume_count:     int  = -1,
+    idempotent_delete: bool = False,
 ) -> TableResult:
 
     start = time.time()
@@ -432,6 +449,15 @@ def migrate_table_worker(
             ddl_str = get_ddl(src_client, database, table)
         except Exception:
             pass
+
+        # Make the delta window idempotent for non-Replacing tables (R8-1).
+        # The anchor safety buffer (and any re-run/overlap) re-copies rows Phase 1
+        # already moved. ReplacingMergeTree collapses them on merge; plain MergeTree
+        # accumulates duplicates. Delete the exact window on target before re-inserting
+        # so the copy is replace-not-append.
+        if delta and idempotent_delete:
+            tgt_client.command(f"DELETE FROM `{database}`.`{table}` {w}")
+            log.info(f"  [DEDUP-DELETE] {table}  window cleared before re-insert")
 
         tgt_client.command(sql_exec(w))
         duration = time.time() - start
@@ -764,6 +790,13 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
         log.error("No tables with parseable anchors. Cannot run Phase 2.")
         sys.exit(1)
 
+    # Engine class per table — Replacing variants self-heal overlap; plain MergeTree
+    # needs idempotent (delete-before-insert) windows to avoid duplicate accumulation (R8-1).
+    replacing_map = {t: is_replacing(tgt_client, database, t) for t in table_positions}
+    log.info("\n[Engines] Overlap handling per table:")
+    for t, r in replacing_map.items():
+        log.info(f"  {t:<40} {'Replacing — dedup handles overlap' if r else 'MergeTree — idempotent window delete'}")
+
     MAX_PASSES = 200
     total_pass = 0
 
@@ -827,6 +860,7 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
                             src, tgt, database, t,
                             dc, wf_str, wt_str,
                             False, False, False,
+                            idempotent_delete=not replacing_map.get(t, False),
                         ): (t, window_to)
                         for t, dc, wf_str, wt_str, window_to in phase2_tasks
                     }
