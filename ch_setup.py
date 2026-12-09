@@ -5,11 +5,14 @@ ch_setup.py — One-time service configuration wizard.
 Creates or updates services/<service>.json. Run once before migrating a service.
 Re-running is safe — existing values shown as defaults.
 
+Passwords can be left blank and supplied at runtime via CH_SOURCE_PASSWORD /
+CH_TARGET_PASSWORD (preferred — keeps them out of the config file).
+
 Usage:
-    python ch_setup.py --service alpha          # interactive wizard
-    python ch_setup.py --service alpha --from-json config.json  # load from file, test, save
-    python ch_setup.py --list                   # show all configured services
-    python ch_setup.py --show alpha             # print config (passwords masked)
+    uv run ch_setup.py --service alpha          # interactive wizard
+    uv run ch_setup.py --service alpha --from-json config.json  # load from file, test, save
+    uv run ch_setup.py --list                   # show all configured services
+    uv run ch_setup.py --show alpha             # print config (passwords masked)
 """
 
 import argparse
@@ -22,8 +25,10 @@ from pathlib import Path
 try:
     import clickhouse_connect
 except ImportError:
-    print("ERROR: pip install clickhouse-connect")
+    print("ERROR: clickhouse-connect missing — run: uv sync")
     sys.exit(1)
+
+from ch_common import METHODS, PASSWORD_ENV, resolve_password
 
 _BASE        = Path(__file__).parent
 SERVICES_DIR = _BASE / "services"
@@ -48,8 +53,11 @@ def masked(cfg: dict) -> dict:
     import copy
     c = copy.deepcopy(cfg)
     for side in ("source", "target"):
-        if side in c:
+        if side in c and c[side].get("password"):
             c[side]["password"] = "***"
+    for k in ("access_key_id", "secret_access_key", "azure_connection_string"):
+        if c.get("backup", {}).get(k):
+            c["backup"][k] = "***"
     return c
 
 def ask(prompt: str, default: str = "", secret: bool = False) -> str:
@@ -106,6 +114,15 @@ def run_wizard(service: str, from_json: str | None) -> None:
             "delta_window_hours":         1,
             "lag_threshold_sec":          60,
             "anchor_safety_buffer_hours": 1,
+            "method":                     "remote_secure",
+        }),
+        "backup":  existing.get("backup", {
+            "storage":           "s3",
+            "url":               "",
+            "source_role_arn":   "",
+            "target_role_arn":   "",
+            "azure_container":   "",
+            "poll_interval_sec": 30,
         }),
         "tables":  existing.get("tables",  {}),   # per-table overrides
         "anchors": existing.get("anchors", {}),   # populated at Phase 1 start
@@ -128,19 +145,38 @@ def run_wizard(service: str, from_json: str | None) -> None:
         print(f"  Press Enter to keep current value.")
         print(f"{'='*55}\n")
 
-        print("SOURCE (GCP) service:")
-        cfg["source"]["host"]     = ask("Hostname",  cfg["source"]["host"])
-        cfg["source"]["port"]     = int(ask("Port",  str(cfg["source"]["port"])))
-        cfg["source"]["user"]     = ask("Username",  cfg["source"]["user"])
-        cfg["source"]["password"] = ask("Password",  cfg["source"]["password"], secret=True)
-        cfg["source"]["database"] = ask("Database",  cfg["source"]["database"])
+        for side in ("source", "target"):
+            print(f"\n{side.upper()} service:")
+            cfg[side]["host"]     = ask("Hostname",  cfg[side]["host"])
+            cfg[side]["port"]     = int(ask("Port",  str(cfg[side]["port"])))
+            cfg[side]["user"]     = ask("Username",  cfg[side]["user"])
+            cfg[side]["password"] = ask(f"Password (blank = use ${PASSWORD_ENV[side]})",
+                                        cfg[side]["password"], secret=True)
+            cfg[side]["database"] = ask("Database",  cfg[side]["database"])
 
-        print("\nTARGET (AWS) service:")
-        cfg["target"]["host"]     = ask("Hostname",  cfg["target"]["host"])
-        cfg["target"]["port"]     = int(ask("Port",  str(cfg["target"]["port"])))
-        cfg["target"]["user"]     = ask("Username",  cfg["target"]["user"])
-        cfg["target"]["password"] = ask("Password",  cfg["target"]["password"], secret=True)
-        cfg["target"]["database"] = ask("Database",  cfg["target"]["database"])
+        print("\nPHASE 1 METHOD:")
+        print("    remote_secure   target pulls tables from source over the network")
+        print("    backup_restore  BACKUP to object storage on source, RESTORE on target")
+        method = ask(f"Method {METHODS}", cfg["migration"].get("method", "remote_secure"))
+        if method not in METHODS:
+            print(f"ERROR: method must be one of {METHODS}")
+            sys.exit(1)
+        cfg["migration"]["method"] = method
+
+        if method == "backup_restore":
+            bk = cfg["backup"]
+            print("\nBACKUP storage (secrets come from env vars, never this file):")
+            print("    CH_BACKUP_ACCESS_KEY_ID / CH_BACKUP_SECRET_ACCESS_KEY  (S3 keys or GCS HMAC)")
+            print("    CH_BACKUP_AZURE_CONNECTION_STRING                       (Azure)")
+            bk["storage"] = ask("Storage (s3 / gcs / azure)", bk.get("storage", "s3"))
+            if bk["storage"] == "azure":
+                bk["azure_container"] = ask("Azure container", bk.get("azure_container", ""))
+            else:
+                bk["url"] = ask("Bucket URL prefix", bk.get("url", ""))
+            if bk["storage"] == "s3":
+                print("    IAM role ARNs only work for a side hosted on AWS; leave blank to use keys.")
+                bk["source_role_arn"] = ask("Source role ARN", bk.get("source_role_arn", ""))
+                bk["target_role_arn"] = ask("Target role ARN", bk.get("target_role_arn", ""))
 
         print("\nMIGRATION settings:")
         cfg["migration"]["table_workers"]             = int(ask("Parallel table workers",          str(cfg["migration"]["table_workers"])))
@@ -154,7 +190,7 @@ def run_wizard(service: str, from_json: str | None) -> None:
 
     src_client, src_info = connect(
         cfg["source"]["host"], cfg["source"]["port"],
-        cfg["source"]["user"], cfg["source"]["password"], "Source"
+        cfg["source"]["user"], resolve_password(cfg, "source"), "Source"
     )
     if src_client:
         print(f"  ✓  Source connected  (ClickHouse {src_info})")
@@ -163,7 +199,7 @@ def run_wizard(service: str, from_json: str | None) -> None:
 
     tgt_client, tgt_info = connect(
         cfg["target"]["host"], cfg["target"]["port"],
-        cfg["target"]["user"], cfg["target"]["password"], "Target"
+        cfg["target"]["user"], resolve_password(cfg, "target"), "Target"
     )
     if tgt_client:
         print(f"  ✓  Target connected  (ClickHouse {tgt_info})")
@@ -212,7 +248,7 @@ def run_wizard(service: str, from_json: str | None) -> None:
                     print(f"    • {t}")
 
     save_config(service, cfg)
-    print(f"\n  Next: python ch_migrate.py --service {service} --dry-run")
+    print(f"\n  Next: uv run ch_migrate.py --service {service} --dry-run")
 
 
 # ── list / show ───────────────────────────────────────────────────────────────
@@ -220,7 +256,7 @@ def run_wizard(service: str, from_json: str | None) -> None:
 def list_services() -> None:
     cfgs = sorted(SERVICES_DIR.glob("*.json"))
     if not cfgs:
-        print("No services configured. Run: python ch_setup.py --service <name>")
+        print("No services configured. Run: uv run ch_setup.py --service <name>")
         return
     print(f"\n{'Service':<20} {'Phase':<22} {'Source':<40} {'Target'}")
     print("-" * 110)
@@ -237,7 +273,7 @@ def list_services() -> None:
 def show_service(service: str) -> None:
     cfg = load_config(service)
     if not cfg:
-        print(f"No config for '{service}'. Run: python ch_setup.py --service {service}")
+        print(f"No config for '{service}'. Run: uv run ch_setup.py --service {service}")
         sys.exit(1)
     print(json.dumps(masked(cfg), indent=2))
 

@@ -34,8 +34,10 @@ from typing import Optional
 try:
     import clickhouse_connect
 except ImportError:
-    print("ERROR: pip install clickhouse-connect")
+    print("ERROR: clickhouse-connect missing — run: uv sync")
     sys.exit(1)
+
+from ch_common import resolve_password
 
 _BASE        = Path(__file__).parent
 SERVICES_DIR = _BASE / "services"
@@ -155,8 +157,8 @@ def run_validation(service: str, cfg: dict, window_start: str, window_end: str,
     tbl_cfg  = cfg.get("tables", {})
     database = src_s.get("database", "default")
 
-    src = make_client(src_s["host"], src_s.get("port", 8443), src_s.get("user","default"), src_s["password"])
-    tgt = make_client(tgt_s["host"], tgt_s.get("port", 8443), tgt_s.get("user","default"), tgt_s["password"])
+    src = make_client(src_s["host"], src_s.get("port", 8443), src_s.get("user","default"), resolve_password(cfg, "source"))
+    tgt = make_client(tgt_s["host"], tgt_s.get("port", 8443), tgt_s.get("user","default"), resolve_password(cfg, "target"))
 
     output_lines = []
     def out(s):
@@ -354,7 +356,7 @@ def run_validation(service: str, cfg: dict, window_start: str, window_end: str,
             out(warn(f"  {t}: error — {e}"))
     checks["write_verification"] = write_check
 
-    out(hdr("[B2] Source frozen? (GCP should not be receiving writes post-cutover)"))
+    out(hdr("[B2] Source frozen? (source should not be receiving writes post-cutover)"))
     freeze_check = {}
     for t, tc_cfg in tbl_cfg.items():
         dc = tc_cfg.get("delta_column")

@@ -6,9 +6,9 @@ Shows where every service stands in the migration lifecycle.
 No connections made — reads local config and run files only.
 
 Usage:
-    python ch_status.py              # all services
-    python ch_status.py alpha        # one service with full detail
-    python ch_status.py alpha --logs # show recent log files too
+    uv run ch_status.py              # all services
+    uv run ch_status.py alpha        # one service with full detail
+    uv run ch_status.py alpha --logs # show recent log files too
 """
 
 import argparse
@@ -27,12 +27,12 @@ PHASE_ORDER = [
     "phase2_ready", "phase2_running", "ready_for_cutover", "cutover_complete",
 ]
 PHASE_NEXT = {
-    "setup":              "Run: python ch_migrate.py --service {s} --pre-check",
-    "phase1_ready":       "Run: python ch_migrate.py --service {s} --dry-run",
-    "phase1_complete":    "Enable dual-write → python ch_migrate.py --service {s} --phase2",
-    "phase2_running":     "Run: python ch_migrate.py --service {s} --phase2 (or in progress)",
-    "ready_for_cutover":  "Run: python ch_validate.py --service {s}  then switch writes",
-    "cutover_complete":   "✓ Migration complete. Decommission GCP service after 72h.",
+    "setup":              "Run: uv run ch_migrate.py --service {s} --pre-check",
+    "phase1_ready":       "Run: uv run ch_migrate.py --service {s} --dry-run",
+    "phase1_complete":    "Enable dual-write → uv run ch_migrate.py --service {s} --phase2",
+    "phase2_running":     "Run: uv run ch_migrate.py --service {s} --phase2 (or in progress)",
+    "ready_for_cutover":  "Run: uv run ch_validate.py --service {s}  then switch writes",
+    "cutover_complete":   "✓ Migration complete. Decommission the source service after 72h.",
 }
 
 BGREEN = "\033[42;30m"; BYELLOW = "\033[43;30m"; BRED = "\033[41;37m"
@@ -93,7 +93,7 @@ def format_ts(ts: str) -> str:
 def show_all() -> None:
     services = all_services()
     if not services:
-        print("No services configured. Run: python ch_setup.py --service <name>")
+        print("No services configured. Run: uv run ch_setup.py --service <name>")
         return
 
     print(f"\n{BLD}{'Service':<20} {'Phase':<25} {'Last Run':<18} {'Last Validate':<18} {'Tables':<8} {'Next step'}{RST}")
@@ -142,6 +142,7 @@ def show_detail(service: str, show_logs: bool) -> None:
     print(f"  Source:   {cfg.get('source',{}).get('host','?')}")
     print(f"  Target:   {cfg.get('target',{}).get('host','?')}")
     print(f"  Database: {cfg.get('source',{}).get('database','default')}")
+    print(f"  Method:   {mig.get('method', 'remote_secure')}")
 
     print(f"\n  {BLD}Tables ({len(tbls)}):{RST}")
     for t, tc in sorted(tbls.items()):
