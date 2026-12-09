@@ -6,13 +6,13 @@ Run at any point during the migration to compare row counts between
 source and target across all fixture tables.
 
 Usage:
-    python 04_verify_fixture.py \
-        --src-host <gcp_host> --src-password <pw> \
-        --tgt-host <aws_host> --tgt-password <pw>
+    uv run fixture/04_verify_fixture.py \
+        --src-host <source_host> --src-password <pw> \
+        --tgt-host <target_host> --tgt-password <pw>
 
     # Source only (before migration starts):
-    python 04_verify_fixture.py \
-        --src-host <gcp_host> --src-password <pw>
+    uv run fixture/04_verify_fixture.py \
+        --src-host <source_host> --src-password <pw>
 """
 
 import argparse
@@ -21,7 +21,7 @@ import os
 try:
     import clickhouse_connect
 except ImportError:
-    print("ERROR: pip install clickhouse-connect")
+    print("ERROR: uv sync")
     raise
 
 TABLES = [

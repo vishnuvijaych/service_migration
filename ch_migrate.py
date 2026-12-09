@@ -2,22 +2,32 @@
 """
 ch_migrate.py — Migration runner with phase state machine.
 
+Migrates one database from a source ClickHouse Cloud service to a target
+service, in any direction (GCP, AWS, Azure, any region).
+
 Reads config from services/<service>.json (created by ch_setup.py).
 Every run writes a result snapshot to runs/ and a log to logs/.
+
+Phase 1 methods (migration.method in config, or --method):
+    remote_secure   target pulls each table via remoteSecure() over the network
+    backup_restore  BACKUP DATABASE on source to object storage (S3 / GCS / Azure),
+                    then RESTORE DATABASE on target — no service-to-service traffic
+Phase 2 (delta catch-up) always uses remoteSecure() for the bounded windows.
 
 Phase flow:
     setup → phase1_complete → ready_for_cutover → cutover_complete
 
 Usage:
-    python ch_migrate.py --service alpha --dry-run         # always first
-    python ch_migrate.py --service alpha --pre-check       # baseline, no data
-    python ch_migrate.py --service alpha                   # Phase 1
-    python ch_migrate.py --service alpha --truncate-target # Phase 1 re-run
-    python ch_migrate.py --service alpha --phase2          # Phase 2 catch-up
-    python ch_migrate.py --service alpha --phase2 --confirm-dual-write  # non-interactive
-    python ch_migrate.py --service alpha --phase2 --dual-write-start "2026-01-01 12:00:00"
-    python ch_migrate.py --service alpha --verify-cutover  # post-cutover checks
-    python ch_migrate.py --service alpha --list-runs       # past runs
+    uv run ch_migrate.py --service alpha --dry-run         # always first
+    uv run ch_migrate.py --service alpha --pre-check       # baseline, no data
+    uv run ch_migrate.py --service alpha                   # Phase 1 (config method)
+    uv run ch_migrate.py --service alpha --method backup_restore
+    uv run ch_migrate.py --service alpha --truncate-target # Phase 1 re-run
+    uv run ch_migrate.py --service alpha --phase2          # Phase 2 catch-up
+    uv run ch_migrate.py --service alpha --phase2 --confirm-dual-write  # non-interactive
+    uv run ch_migrate.py --service alpha --phase2 --dual-write-start "2026-01-01 12:00:00"
+    uv run ch_migrate.py --service alpha --verify-cutover  # post-cutover checks
+    uv run ch_migrate.py --service alpha --list-runs       # past runs
 """
 
 import argparse
@@ -37,8 +47,10 @@ from typing import Optional
 try:
     import clickhouse_connect
 except ImportError:
-    print("ERROR: pip install clickhouse-connect")
+    print("ERROR: clickhouse-connect missing — run: uv sync")
     sys.exit(1)
+
+from ch_common import METHODS, resolve_password
 
 # ── Paths — always relative to script location, not CWD (R3-7) ──────────────
 _BASE        = Path(__file__).parent
@@ -114,8 +126,8 @@ def conn_cfg(cfg: dict, side: str) -> ConnCfg:
     s = cfg[side]
     return ConnCfg(
         host=s["host"], user=s.get("user", "default"),
-        password=s["password"], database=s.get("database", "default"),
-        http_port=s.get("port", 8443),
+        password=resolve_password(cfg, side), database=s.get("database", "default"),
+        http_port=s.get("port", 8443), native_port=s.get("native_port", 9440),
     )
 
 def make_client(cc: ConnCfg):
@@ -271,30 +283,52 @@ def new_tables_since_anchors(client, database: str, anchors: dict, tbl_cfg: dict
 
 # ── Guard ─────────────────────────────────────────────────────────────────────
 
-def guard_swap(src: ConnCfg, tgt: ConnCfg, confirm_flag: bool = False) -> None:
-    """Detect swapped source/target. Also catch identical hosts (R4-3)."""
+def guard_swap(src: ConnCfg, tgt: ConnCfg, cfg: Optional[dict] = None) -> None:
+    """
+    Abort if source and target point at the same service (R4-3), or — given cfg —
+    if they differ from the hosts Phase 1 ran with. Phase 2 deletes windows on the
+    target, so a source/target swapped after Phase 1 would delete production rows.
+    """
     if src.host == tgt.host and src.database == tgt.database:
         log.error("ABORT: source and target appear to be the same service. Check config.")
         sys.exit(1)
-
-    src_gcp = "gcp" in src.host.lower()
-    tgt_aws = "aws" in tgt.host.lower()
-    src_aws = "aws" in src.host.lower()
-    tgt_gcp = "gcp" in tgt.host.lower()
-
-    if src_aws and tgt_gcp:
-        log.error("ABORT: source host contains 'aws' and target 'gcp' — looks inverted.")
+    hosts = (cfg or {}).get("phase1_hosts")
+    if hosts and (hosts.get("source"), hosts.get("target")) != (src.host, tgt.host):
+        log.error("ABORT: source/target differ from the ones Phase 1 ran with.")
+        log.error(f"  Phase 1: {hosts.get('source')}  →  {hosts.get('target')}")
+        log.error(f"  Now    : {src.host}  →  {tgt.host}")
+        log.error("  Fix the config, or re-run Phase 1 if the change is intended.")
         sys.exit(1)
+    log.info(f"  Direction: {src.host}  →  {tgt.host}")
 
-    if not src_gcp and not tgt_aws:
-        log.warning(f"Cannot confirm source=GCP / target=AWS from hostnames.")
-        log.warning(f"  source={src.host}  target={tgt.host}")
-        if confirm_flag:
-            log.info("  --confirm-dual-write passed — proceeding.")
+def confirm_target_writes(tgt: ConnCfg, tgt_client, database: str, tables: list[str],
+                          confirm_host: Optional[str]) -> None:
+    """
+    Phase 1 can TRUNCATE target tables (--truncate-target, resume after a partial
+    insert, cleanup after a failure, backup_restore). With any-direction support
+    the hostnames no longer tell us which side is production, so when the target
+    already holds data the operator must name it: typed, or --confirm-target-host.
+    """
+    non_empty = [t for t in tables
+                 if table_exists(tgt_client, database, t) and exact_count(tgt_client, database, t) > 0]
+    if not non_empty:
+        return
+    log.warning(f"\n  ⚠  The TARGET already has data in {len(non_empty)} table(s): {non_empty[:5]}"
+                f"{' …' if len(non_empty) > 5 else ''}")
+    log.warning(f"     This run may TRUNCATE tables on the target: {tgt.host}")
+    if confirm_host is not None:
+        if confirm_host == tgt.host:
+            log.info("  --confirm-target-host matches the target — proceeding.")
             return
-        ans = input("    Continue anyway? (yes/no): ").strip().lower()
-        if ans != "yes":
-            sys.exit(0)
+        log.error(f"ABORT: --confirm-target-host '{confirm_host}' is not the target ({tgt.host}).")
+        sys.exit(1)
+    if not sys.stdin.isatty():
+        log.error("ABORT: non-interactive run — pass --confirm-target-host <target hostname>.")
+        sys.exit(1)
+    ans = input(f"     Type the target hostname to continue: ").strip()
+    if ans != tgt.host:
+        print("  Aborted: hostname did not match the target.")
+        sys.exit(1)
 
 # ── Progress heartbeat ────────────────────────────────────────────────────────
 
@@ -324,6 +358,252 @@ class HeartbeatLogger:
         while not self._stop.wait(self._interval):
             elapsed = int(time.time() - self._start)
             log.info(f"  ⏳  {self._label} — still running  ({elapsed}s elapsed)")
+
+# ── Backup / restore pathway ──────────────────────────────────────────────────
+
+BACKUP_DONE    = "BACKUP_CREATED"
+RESTORE_DONE   = "RESTORED"
+BACKUP_IN_PROGRESS = "CREATING_BACKUP"
+BACKUP_FAILED_STATES = {"BACKUP_FAILED", "RESTORE_FAILED", "BACKUP_CANCELLED", "RESTORE_CANCELLED"}
+
+def backup_cfg(cfg: dict) -> dict:
+    """Backup storage settings. Secrets come from env vars first, then config."""
+    bk = dict(cfg.get("backup", {}))
+    bk.setdefault("storage", "s3")
+    bk.setdefault("poll_interval_sec", 30)
+    bk.setdefault("max_wait_hours", 24)
+    bk["access_key_id"] = (os.environ.get("CH_BACKUP_ACCESS_KEY_ID")
+                           or bk.get("access_key_id", ""))
+    bk["secret_access_key"] = (os.environ.get("CH_BACKUP_SECRET_ACCESS_KEY")
+                               or bk.get("secret_access_key", ""))
+    bk["azure_connection_string"] = (os.environ.get("CH_BACKUP_AZURE_CONNECTION_STRING")
+                                     or bk.get("azure_connection_string", ""))
+    return bk
+
+def backup_cfg_errors(bk: dict) -> list[str]:
+    errs = []
+    storage = bk["storage"]
+    if storage in ("s3", "gcs"):
+        if not bk.get("url"):
+            errs.append("backup.url is required (e.g. https://<bucket>.s3.<region>.amazonaws.com/<prefix> "
+                        "or https://storage.googleapis.com/<bucket>/<prefix>)")
+        for side in ("source", "target"):
+            has_role = bool(bk.get(f"{side}_role_arn"))
+            has_keys = bool(bk["access_key_id"] and bk["secret_access_key"])
+            if not (has_role or has_keys):
+                errs.append(f"no credentials for the {side} side: set backup.{side}_role_arn "
+                            f"or CH_BACKUP_ACCESS_KEY_ID / CH_BACKUP_SECRET_ACCESS_KEY")
+            if has_role and storage == "gcs":
+                errs.append(f"backup.{side}_role_arn only works with S3; GCS needs HMAC keys")
+    elif storage == "azure":
+        if not bk["azure_connection_string"]:
+            errs.append("backup.azure_connection_string (or CH_BACKUP_AZURE_CONNECTION_STRING) is required")
+        if not bk.get("azure_container"):
+            errs.append("backup.azure_container is required")
+    else:
+        errs.append(f"backup.storage must be s3, gcs or azure (got '{storage}')")
+    return errs
+
+def storage_sql(bk: dict, path: str, side: str, redact: bool) -> str:
+    """
+    Destination for BACKUP ... TO / source for RESTORE ... FROM.
+    GCS goes through the S3 function with HMAC keys. An IAM role ARN
+    (extra_credentials) is only usable by a service hosted on AWS, so it is
+    configured per side.
+    """
+    secret = (lambda v: _REDACT) if redact else _q
+    if bk["storage"] == "azure":
+        return (f"AzureBlobStorage('{secret(bk['azure_connection_string'])}', "
+                f"'{_q(bk['azure_container'])}', '{_q(path)}')")
+    url  = f"{bk['url'].rstrip('/')}/{path}"
+    role = bk.get(f"{side}_role_arn")
+    if role:
+        return f"S3('{_q(url)}', extra_credentials(role_arn = '{_q(role)}'))"
+    # The S3 backup engine takes only (url) or (url, key, secret): no session
+    # token, so temporary STS credentials can't be used here.
+    return f"S3('{_q(url)}', '{secret(bk['access_key_id'])}', '{secret(bk['secret_access_key'])}')"
+
+def backup_location(bk: dict) -> str:
+    """Where backups go, for checking that a saved backup is still reachable as configured."""
+    where = bk.get("azure_container") if bk["storage"] == "azure" else bk.get("url", "").rstrip("/")
+    return f"{bk['storage']}:{where}"
+
+def backup_sql(bk: dict, database: str, path: str, redact: bool = False) -> str:
+    return f"BACKUP DATABASE `{database}` TO {storage_sql(bk, path, 'source', redact)}"
+
+def restore_sql(bk: dict, database: str, path: str, redact: bool = False) -> str:
+    return f"RESTORE DATABASE `{database}` FROM {storage_sql(bk, path, 'target', redact)}"
+
+def backup_op_status(client, op_id: str) -> Optional[tuple]:
+    """
+    Look up an async BACKUP/RESTORE in system.backups. The table is per-replica
+    and the HTTP load balancer can route polls to any replica, so check all of them.
+    """
+    for table in ("clusterAllReplicas(default, system.backups)", "system.backups"):
+        try:
+            rows = client.query(
+                f"SELECT status, error, total_size, bytes_read FROM {table} "
+                f"WHERE id = '{_q(op_id)}' ORDER BY start_time DESC LIMIT 1"
+            ).result_rows
+        except Exception:
+            continue
+        if rows:
+            return rows[0]
+    return None
+
+def wait_backup_op(client, op_id: str, label: str, done_status: str,
+                   poll_sec: int, max_wait_sec: float) -> tuple[str, str]:
+    """Poll until the operation succeeds, fails or times out. Returns (status, error)."""
+    missing  = 0
+    deadline = time.time() + max_wait_sec
+    try:
+        while True:
+            if time.time() > deadline:
+                return "TIMEOUT", (f"{label} id {op_id} still running after {max_wait_sec / 3600:.1f}h "
+                                   f"(backup.max_wait_hours); it keeps running server-side")
+            st = backup_op_status(client, op_id)
+            if st is None:
+                missing += 1
+                if missing >= 10:
+                    return "NOT_FOUND", f"{label} id {op_id} not found in system.backups"
+            else:
+                status, err, total, read = st
+                log.info(f"  {label}: {status}  total={total or 0:,}B  read={read or 0:,}B")
+                if status == done_status:
+                    return status, ""
+                if status in BACKUP_FAILED_STATES:
+                    return status, err
+            time.sleep(poll_sec)
+    except KeyboardInterrupt:
+        log.warning(f"  Interrupted. {label} keeps running server-side (id={op_id}).")
+        log.warning(f"  Re-run Phase 1 to resume waiting on it.")
+        raise
+
+def start_backup_op(client, sql: str) -> tuple[Optional[str], str]:
+    """
+    Run BACKUP/RESTORE with ASYNC so long operations don't hold the HTTP request open.
+    Returns (id, status), or (None, error) if the server rejected the statement
+    (bad credentials, bucket permissions, a mismatched database definition, …).
+    """
+    try:
+        op_id, status = client.query(sql + " ASYNC").result_rows[0][:2]
+        return op_id, status
+    except Exception as e:
+        return None, str(e)
+
+def transfer_backup_restore(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
+                            run: dict, tables: list[str], ts: str,
+                            truncate: bool, dry_run: bool) -> list[TableResult]:
+    """
+    Phase 1 data movement via object storage. RESTORE DATABASE recreates tables,
+    views and MVs on the target; restored parts don't trigger MVs, so no double counting.
+    """
+    database   = src.database
+    bk         = backup_cfg(cfg)
+    poll_sec   = int(bk["poll_interval_sec"])
+    max_wait   = float(bk["max_wait_hours"]) * 3600
+    src_client = make_client(src)
+    tgt_client = make_client(tgt)
+    state      = cfg.get("backup_state", {})
+    reuse      = bool(state.get("reusable"))
+    path       = state["path"] if reuse else f"{service}/{database}/{ts}"
+
+    log.info(f"\n[Step 1] Backup  {src.host} → {bk['storage']}  path={path}")
+    log.info(f"    {backup_sql(bk, database, path, redact=True)}")
+    log.info(f"[Step 2] Restore {bk['storage']} → {tgt.host}")
+    log.info(f"    {restore_sql(bk, database, path, redact=True)}")
+    run["backup"] = {"storage": bk["storage"], "path": path, "reused": reuse}
+
+    if dry_run:
+        return [TableResult(table=t, status="skipped") for t in tables]
+
+    # RESTORE refuses non-empty tables; appending would duplicate data.
+    non_empty = [t for t in tables
+                 if table_exists(tgt_client, database, t) and exact_count(tgt_client, database, t) > 0]
+    if non_empty and not truncate:
+        log.error(f"  Target tables already contain data: {non_empty}")
+        log.error(f"  Re-run with --truncate-target to clear them before restoring.")
+        run["status"] = "aborted_target_not_empty"
+        return [TableResult(table=t, status="failed", error="target not empty") for t in non_empty]
+    for t in non_empty:
+        tgt_client.command(f"TRUNCATE TABLE `{database}`.`{t}`")
+        log.info(f"  [TRUNCATE] {t}")
+
+    start = time.time()
+
+    # ── Backup (skipped when a previous run's backup is reusable) ────────────
+    if state.get("status") == BACKUP_DONE and reuse:
+        log.info(f"  Reusing completed backup from {state.get('created_at')}")
+    else:
+        if reuse and state.get("backup_id"):
+            backup_id = state["backup_id"]
+            log.info(f"  Resuming wait on in-flight backup {backup_id}")
+        else:
+            backup_id, status = start_backup_op(src_client, backup_sql(bk, database, path))
+            if backup_id is None:
+                log.error(f"  ✗  BACKUP rejected by the source: {status}")
+                run["backup"].update(backup_status="START_FAILED", backup_error=status)
+                return [TableResult(table=t, status="failed", error="backup not started") for t in tables]
+            log.info(f"  Backup started: id={backup_id} status={status}")
+            # The anchors recorded just before this backup belong to it: a reused
+            # backup must come with these anchors, or Phase 2 starts too late.
+            cfg["backup_state"] = {"path": path, "database": database, "backup_id": backup_id,
+                                   "status": status, "created_at": ts, "reusable": True,
+                                   "anchors": cfg.get("anchors", {}),
+                                   "location": backup_location(bk)}
+            save_cfg(service, cfg)
+        status, err = wait_backup_op(src_client, backup_id, "backup", BACKUP_DONE, poll_sec, max_wait)
+        cfg["backup_state"].update(status=status)
+        # A timed-out backup may still finish: keep it so the next run resumes waiting
+        if status not in (BACKUP_DONE, "TIMEOUT"):
+            cfg["backup_state"]["reusable"] = False
+        save_cfg(service, cfg)
+        run["backup"].update(backup_id=backup_id, backup_status=status, backup_error=err)
+        if status != BACKUP_DONE:
+            log.error(f"  ✗  Backup {status}: {err}")
+            return [TableResult(table=t, status="failed", error=f"backup {status}") for t in tables]
+        log.info(f"  ✓  Backup complete ({time.time()-start:.0f}s)")
+
+    # ── Restore ──────────────────────────────────────────────────────────────
+    restore_id, status = start_backup_op(tgt_client, restore_sql(bk, database, path))
+    if restore_id is None:
+        log.error(f"  ✗  RESTORE rejected by the target: {status}")
+        log.error(f"  The backup is kept and will be reused on the next run.")
+        run["backup"].update(restore_status="START_FAILED", restore_error=status)
+        return [TableResult(table=t, status="failed", error="restore not started") for t in tables]
+    log.info(f"  Restore started: id={restore_id} status={status}")
+    status, err = wait_backup_op(tgt_client, restore_id, "restore", RESTORE_DONE, poll_sec, max_wait)
+    run["backup"].update(restore_id=restore_id, restore_status=status, restore_error=err)
+    duration = time.time() - start
+    if status != RESTORE_DONE:
+        log.error(f"  ✗  Restore {status}: {err}")
+        log.error(f"  The backup is kept and will be reused. Partially restored tables must be")
+        log.error(f"  cleared first: re-run with --truncate-target.")
+        return [TableResult(table=t, status="failed", error=f"restore {status}") for t in tables]
+    log.info(f"  ✓  Restore complete ({duration:.0f}s total)")
+
+    # A table missing from the restore (e.g. created on the source after a reused
+    # backup) must fail here: Phase 1 validation only warns on live-table deltas.
+    results = []
+    for t in tables:
+        sc = exact_count(src_client, database, t)
+        if not table_exists(tgt_client, database, t):
+            results.append(TableResult(table=t, status="failed", source_rows=sc,
+                                       duration_sec=duration, error="not in backup — missing on target"))
+            log.error(f"  ✗  {t:<40} missing on target after restore (not in the backup?)")
+            continue
+        tc = exact_count(tgt_client, database, t)
+        if tc == 0 and sc > 0:
+            results.append(TableResult(table=t, status="failed", source_rows=sc, target_rows=0,
+                                       duration_sec=duration, error="restored empty"))
+            log.error(f"  ✗  {t:<40} restored with 0 rows, source has {sc:,}")
+            continue
+        results.append(TableResult(table=t, status="ok", source_rows=sc, target_rows=tc,
+                                   duration_sec=duration))
+        log.info(f"  ✓  {t:<40} {tc:>12,} rows")
+    if any(r.status == "failed" for r in results):
+        log.error("  Some tables are missing or empty — take a fresh snapshot with --new-backup.")
+    return results
 
 # ── Pre-checks ────────────────────────────────────────────────────────────────
 
@@ -508,7 +788,8 @@ def migrate_table_worker(
 
 def phase1(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
            truncate: bool, dry_run: bool, skip_validation: bool,
-           confirm: bool = False) -> dict:
+           method: str, new_backup: bool = False,
+           confirm_target_host: Optional[str] = None) -> dict:
 
     ts       = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     database = src.database
@@ -521,16 +802,36 @@ def phase1(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
     log.info(f"  Service  : {service}")
     log.info(f"  Source   : {src.host}  [{database}]")
     log.info(f"  Target   : {tgt.host}  [{tgt.database}]")
-    log.info(f"  Workers  : {workers}")
+    log.info(f"  Method   : {method}")
+    if method == "remote_secure":
+        log.info(f"  Workers  : {workers}")
     log.info(f"  Log      : {log_path}")
     if dry_run:  log.info("  Mode     : DRY RUN")
     if truncate: log.info("  Mode     : TRUNCATE TARGET before each table")
     log.info("=" * 60)
 
-    guard_swap(src, tgt, confirm)
+    guard_swap(src, tgt)
+
+    if method == "backup_restore":
+        errs = backup_cfg_errors(backup_cfg(cfg))
+        if errs:
+            for e in errs:
+                log.error(f"  ✗  {e}")
+            sys.exit(1)
+        state = cfg.get("backup_state", {})
+        why_not = ("--new-backup"                       if new_backup else
+                   "it is for another database"         if state.get("database") != database else
+                   "no anchors were saved with it"      if not state.get("anchors") else
+                   "backup storage settings changed"    if state.get("location") != backup_location(backup_cfg(cfg)) else
+                   None)
+        if state.get("reusable") and why_not:
+            log.info(f"  Not reusing the previous backup: {why_not}.")
+        state["reusable"] = bool(state.get("reusable")) and why_not is None
+        cfg["backup_state"] = state
+    reuse_backup = method == "backup_restore" and cfg["backup_state"]["reusable"]
 
     run = {
-        "service": service, "phase": "phase1_historical",
+        "service": service, "phase": "phase1_historical", "method": method,
         "started_at": ts, "finished_at": None, "status": "running",
         "dry_run": dry_run, "source_host": src.host, "target_host": tgt.host,
         "database": database, "log_file": str(log_path),
@@ -551,117 +852,148 @@ def phase1(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
         save_run(service, ts, run)
         sys.exit(1)
 
+    # remote_secure truncates on resume/failure; backup_restore only with --truncate-target
+    if not dry_run and (method == "remote_secure" or truncate):
+        confirm_target_writes(tgt, tgt_client, database,
+                              get_mergetree_tables(src_client, database), confirm_target_host)
+
     # ── Record anchors IMMEDIATELY and save to config (R2-1) ─────────────────
     # Anchors are written to config NOW, before any data moves.
     # If Phase 1 fails, Phase 2 can still find the anchors.
-    log.info("\n[Anchors] Recording source max timestamps...")
-    anchors = {}
-    mig     = cfg.get("migration", {})
-    buffer_h = mig.get("anchor_safety_buffer_hours", 1)  # R1-4: apply buffer
-
-    for t, tc in tbl_cfg.items():
-        if tc.get("static"):
-            continue
-        dc = tc.get("delta_column")
-        if not dc:
-            continue
-        raw = max_ts_str(src_client, database, t, dc)
-        if raw is None:
-            # Empty table — use epoch as anchor so Phase 2 doesn't skip it (R1-7)
-            log.warning(f"  {t:<40} empty table — anchor set to epoch (will catch all future rows)")
-            raw = "1970-01-01 00:00:00"
-        anchors[t] = {"delta_column": dc, "anchor_ts": raw,
-                      "buffer_hours": buffer_h}
-        log.info(f"  {t:<40} anchor = {raw}  (buffer={buffer_h}h)")
-
-    run["anchors"] = anchors
-
-    # Save anchors to config immediately (R2-1) — before any data moves
-    if not dry_run:
-        cfg["anchors"] = anchors
-        # A dual-write start recorded against older anchors no longer applies
-        if cfg.pop("dual_write_start", None):
-            log.info(f"  Cleared previous dual_write_start (new anchors).")
-        save_cfg(service, cfg)
-        log.info(f"  Anchors saved to config.")
-
-    # Ensure target DB
-    if not dry_run:
-        tgt_client.command(f"CREATE DATABASE IF NOT EXISTS `{_q(database)}`")
-
-    # DDL
-    log.info("\n[Step 1] DDL replication...")
-    tables     = get_mergetree_tables(src_client, database)
-    mv_targets = get_mv_targets(src_client, database)
-
-    for table in tables:
-        ddl = get_ddl(src_client, database, table)
-        if table_exists(tgt_client, database, table):
-            log.info(f"  [SKIP DDL] {table} — already exists")
-            continue
+    # A reused backup keeps the anchors recorded just before it was taken,
+    # otherwise Phase 2 would skip the rows written between backup and now.
+    if reuse_backup:
+        anchors = cfg["backup_state"]["anchors"]
+        run["anchors"] = anchors
+        log.info("\n[Anchors] Reusing anchors recorded with the existing backup "
+                 "(pass --new-backup for a fresh snapshot)")
+        if not dry_run and cfg.get("anchors") != anchors:
+            # Another run replaced them since the backup; put the backup's back
+            cfg["anchors"] = anchors
+            cfg.pop("dual_write_start", None)
+            log.info("  Config anchors restored to the backup's.")
         if not dry_run:
-            tgt_client.command(ddl)
-            log.info(f"  [CREATE] {table}")
-        else:
-            log.info(f"  [DRY-RUN CREATE] {table}")
+            cfg["phase1_hosts"] = {"source": src.host, "target": tgt.host}
+            save_cfg(service, cfg)
+    else:
+        anchors = {}
+        mig     = cfg.get("migration", {})
+        buffer_h = mig.get("anchor_safety_buffer_hours", 1)  # R1-4: apply buffer
 
-    # Data migration with heartbeat (R3-2)
-    log.info(f"\n[Step 2] Data migration ({len(tables)} tables, {workers} workers)...")
-    heartbeat  = HeartbeatLogger(interval_sec=60)
-    heartbeat.start(f"Phase 1 data migration for {service}")
+        for t, tc in tbl_cfg.items():
+            if tc.get("static"):
+                continue
+            dc = tc.get("delta_column")
+            if not dc:
+                continue
+            raw = max_ts_str(src_client, database, t, dc)
+            if raw is None:
+                # Empty table — use epoch as anchor so Phase 2 doesn't skip it (R1-7)
+                log.warning(f"  {t:<40} empty table — anchor set to epoch (will catch all future rows)")
+                raw = "1970-01-01 00:00:00"
+            anchors[t] = {"delta_column": dc, "anchor_ts": raw,
+                          "buffer_hours": buffer_h}
+            log.info(f"  {t:<40} anchor = {raw}  (buffer={buffer_h}h)")
 
-    pre_counts = pre.get("row_counts", {})
-    results: list[TableResult] = []
+        run["anchors"] = anchors
 
-    try:
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {
-                ex.submit(
-                    migrate_table_worker,
-                    src, tgt, database, t,
-                    None, None, None,
-                    tbl_cfg.get(t, {}).get("static", False),
-                    truncate, dry_run,
-                    pre_counts.get(t, -1) if not truncate else -1,
-                ): t for t in tables
-            }
-            for future in as_completed(futures):
-                t = futures[future]
-                try:
-                    r = future.result()
-                    results.append(r)
-                    if r.status == "ok":
-                        log.info(f"  ✓  {t:<40} {r.target_rows:>12,} rows  ({r.duration_sec:.1f}s)")
-                    elif r.status in ("skipped", "resumed"):
-                        log.info(f"  ~  {t:<40} {r.status}")
-                    else:
-                        log.error(f"  ✗  {t:<40} FAILED: {r.error}")
-                except Exception as e:
-                    results.append(TableResult(table=t, status="failed", error=str(e)))
-                    log.error(f"  ✗  {t}  EXCEPTION: {e}")
-    finally:
-        heartbeat.stop()
+        # Save anchors to config immediately (R2-1) — before any data moves
+        if not dry_run:
+            cfg["anchors"] = anchors
+            cfg["phase1_hosts"] = {"source": src.host, "target": tgt.host}
+            # A dual-write start recorded against older anchors no longer applies
+            if cfg.pop("dual_write_start", None):
+                log.info(f"  Cleared previous dual_write_start (new anchors).")
+            # Nor does a backup taken with older anchors (any method records new ones)
+            if cfg.get("backup_state", {}).get("reusable"):
+                cfg["backup_state"]["reusable"] = False
+                log.info(f"  Previous backup no longer reusable (new anchors).")
+            save_cfg(service, cfg)
+            log.info(f"  Anchors saved to config.")
 
-    run["tables"] = [asdict(r) for r in results]
+    tables = get_mergetree_tables(src_client, database)
 
-    # MVs
-    mvs = get_mvs(src_client, database)
-    if mvs:
-        log.info(f"\n[Step 3] Materialized views ({len(mvs)})...")
-        for mv_name, mv_ddl in mvs:
-            if table_exists(tgt_client, database, mv_name):
-                log.info(f"  [SKIP MV] {mv_name}")
+    if method == "backup_restore":
+        results = transfer_backup_restore(service, src, tgt, cfg, run, tables, ts,
+                                          truncate, dry_run)
+        run["tables"] = [asdict(r) for r in results]
+        if run["status"] == "aborted_target_not_empty":
+            save_run(service, ts, run)
+            sys.exit(1)
+    else:
+        log.info("\n[Step 1] DDL replication...")
+        if not dry_run:
+            tgt_client.command(f"CREATE DATABASE IF NOT EXISTS `{_q(database)}`")
+
+        for table in tables:
+            ddl = get_ddl(src_client, database, table)
+            if table_exists(tgt_client, database, table):
+                log.info(f"  [SKIP DDL] {table} — already exists")
                 continue
             if not dry_run:
-                tgt_client.command(mv_ddl)
-                log.info(f"  [CREATE MV] {mv_name}")
+                tgt_client.command(ddl)
+                log.info(f"  [CREATE] {table}")
             else:
-                log.info(f"  [DRY-RUN MV] {mv_name}")
-        run["mvs"] = [{"name": n, "ddl": d} for n, d in mvs]
+                log.info(f"  [DRY-RUN CREATE] {table}")
+
+        # Data migration with heartbeat (R3-2)
+        log.info(f"\n[Step 2] Data migration ({len(tables)} tables, {workers} workers)...")
+        heartbeat  = HeartbeatLogger(interval_sec=60)
+        heartbeat.start(f"Phase 1 data migration for {service}")
+
+        pre_counts = pre.get("row_counts", {})
+        results: list[TableResult] = []
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futures = {
+                    ex.submit(
+                        migrate_table_worker,
+                        src, tgt, database, t,
+                        None, None, None,
+                        tbl_cfg.get(t, {}).get("static", False),
+                        truncate, dry_run,
+                        pre_counts.get(t, -1) if not truncate else -1,
+                    ): t for t in tables
+                }
+                for future in as_completed(futures):
+                    t = futures[future]
+                    try:
+                        r = future.result()
+                        results.append(r)
+                        if r.status == "ok":
+                            log.info(f"  ✓  {t:<40} {r.target_rows:>12,} rows  ({r.duration_sec:.1f}s)")
+                        elif r.status in ("skipped", "resumed"):
+                            log.info(f"  ~  {t:<40} {r.status}")
+                        else:
+                            log.error(f"  ✗  {t:<40} FAILED: {r.error}")
+                    except Exception as e:
+                        results.append(TableResult(table=t, status="failed", error=str(e)))
+                        log.error(f"  ✗  {t}  EXCEPTION: {e}")
+        finally:
+            heartbeat.stop()
+
+        run["tables"] = [asdict(r) for r in results]
+
+        # MVs
+        mvs = get_mvs(src_client, database)
+        if mvs:
+            log.info(f"\n[Step 3] Materialized views ({len(mvs)})...")
+            for mv_name, mv_ddl in mvs:
+                if table_exists(tgt_client, database, mv_name):
+                    log.info(f"  [SKIP MV] {mv_name}")
+                    continue
+                if not dry_run:
+                    tgt_client.command(mv_ddl)
+                    log.info(f"  [CREATE MV] {mv_name}")
+                else:
+                    log.info(f"  [DRY-RUN MV] {mv_name}")
+            run["mvs"] = [{"name": n, "ddl": d} for n, d in mvs]
 
     # Validation — flag live-table deltas as warnings, not hard failures (R1-5)
     val_results = []
-    if not skip_validation and not dry_run:
+    restore_failed = method == "backup_restore" and any(r.status == "failed" for r in results)
+    if not skip_validation and not dry_run and not restore_failed:
         log.info("\n[Step 4] Validation...")
         live_tables = {t for t, tc in tbl_cfg.items() if not tc.get("static") and tc.get("delta_column")}
         for t in tables:
@@ -713,13 +1045,17 @@ def phase1(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
         log.info(f"  Anchors already saved.")
         log.info(f"\n  Next steps:")
         log.info(f"    1. Enable dual-write in your application")
-        log.info(f"    2. python ch_migrate.py --service {service} --phase2")
+        log.info(f"    2. uv run ch_migrate.py --service {service} --phase2")
     elif run["status"] == "failed":
         log.error("\n  Phase 1 FAILED.")
         if failed_names:
             log.error(f"  Failed tables: {failed_names}")
-        log.error(f"  Tables were auto-truncated on failure — safe to re-run as-is.")
-        log.error(f"  For a full clean restart: add --truncate-target")
+        if method == "remote_secure":
+            log.error(f"  Tables were auto-truncated on failure — safe to re-run as-is.")
+            log.error(f"  For a full clean restart: add --truncate-target")
+        else:
+            log.error(f"  Re-run with --truncate-target (reuses the backup if it completed),")
+            log.error(f"  or add --new-backup to take a fresh snapshot.")
         sys.exit(1)
 
     return run
@@ -795,16 +1131,17 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
     log.info(f"  Window size   : {window_h}h")
     log.info(f"  Anchor buffer : {buffer_h}h")
     log.info(f"  Workers       : {workers}")
+    log.info(f"  Transfer      : remoteSecure() (target pulls each window from source)")
     log.info(f"  Log           : {log_path}")
     if dry_run: log.info("  Mode          : DRY RUN")
     log.info("=" * 60)
 
-    guard_swap(src, tgt, confirm)
+    guard_swap(src, tgt, cfg)
 
     # Dual-write confirmation — accept --confirm-dual-write flag for non-interactive use (R3-1)
     if not dry_run and not confirm:
         print("\n  ⚠  Dual-write must be active before running Phase 2.")
-        print("     Data written to GCP between Phase 1 and now must flow to BOTH services.")
+        print("     Data written to the source since Phase 1 must flow to BOTH services.")
         print("     Pass --confirm-dual-write to skip this prompt (for scripted/tmux use).")
         ans = input("     Dual-write is active? (yes/no): ").strip().lower()
         if ans != "yes":
@@ -1036,9 +1373,9 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
         save_cfg(service, cfg)
         log.info(f"\n  Phase 2 complete. Phase → ready_for_cutover")
         log.info(f"\n  Next:")
-        log.info(f"    python ch_validate.py --service {service}")
-        log.info(f"    (switch writes to AWS)")
-        log.info(f"    python ch_migrate.py --service {service} --verify-cutover")
+        log.info(f"    uv run ch_validate.py --service {service}")
+        log.info(f"    (switch application writes to the target service)")
+        log.info(f"    uv run ch_migrate.py --service {service} --verify-cutover")
     elif run["status"] == "failed":
         sys.exit(1)
 
@@ -1055,6 +1392,7 @@ def verify_cutover(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict) -> None:
     log.info("=" * 60)
     log.info(f"  CUTOVER VERIFICATION  —  {service}")
     log.info("=" * 60)
+    guard_swap(src, tgt, cfg)
 
     src_client = make_client(src)
     tgt_client = make_client(tgt)
@@ -1156,7 +1494,7 @@ def verify_cutover(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict) -> None:
 
 def main():
     p = argparse.ArgumentParser(
-        description="ClickHouse GCP→AWS migration runner",
+        description="ClickHouse Cloud service-to-service migration runner",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -1171,6 +1509,13 @@ def main():
     p.add_argument("--list-runs",          action="store_true")
     p.add_argument("--confirm-dual-write", action="store_true",
                    help="Skip the interactive dual-write prompt (for tmux/nohup use)")
+    p.add_argument("--method", choices=METHODS,
+                   help="Phase 1 transfer method (overrides migration.method in config)")
+    p.add_argument("--new-backup", action="store_true",
+                   help="backup_restore: take a fresh backup instead of reusing the last one")
+    p.add_argument("--confirm-target-host", metavar="HOST",
+                   help="Phase 1: confirm the target hostname when the target already has data "
+                        "(required for non-interactive runs that may truncate it)")
     p.add_argument("--dual-write-start", metavar="'YYYY-MM-DD HH:MM:SS'",
                    help="Phase 2: UTC time from which ALL writers were dual-writing. "
                         "Phase 2 copies up to here. Default: now (saved for re-runs).")
@@ -1206,11 +1551,17 @@ def main():
                dual_write_start=args.dual_write_start)
         return
 
+    method = args.method or cfg.get("migration", {}).get("method", "remote_secure")
+    if method not in METHODS:
+        print(f"ERROR: migration.method must be one of {METHODS} (got '{method}')")
+        sys.exit(1)
     phase1(args.service, src, tgt, cfg,
            truncate=args.truncate_target,
            dry_run=args.dry_run,
            skip_validation=args.skip_validation,
-           confirm=args.confirm_dual_write)
+           method=method,
+           new_backup=args.new_backup,
+           confirm_target_host=args.confirm_target_host)
 
 if __name__ == "__main__":
     main()

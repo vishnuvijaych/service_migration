@@ -3,7 +3,7 @@
 03_incremental_load.py — Insert 500K new rows simulating live ingest.
 
 Run this WHILE the migration is in progress (Phase 1 complete, Phase 2
-catch-up running) to simulate the ingest pipeline still writing to GCP.
+catch-up running) to simulate the ingest pipeline still writing to the source.
 
 WARNING: Run this EXACTLY ONCE per test cycle. Running it a second time
 inserts duplicate rows into MergeTree tables (users, sessions), which will
@@ -22,12 +22,12 @@ Row distribution (~500K new rows):
     analytics_db.dimensions   0      (static)
 
 Usage:
-    export CH_SOURCE_HOST="<gcp_host>"
+    export CH_SOURCE_HOST="<source_host>"
     export CH_SOURCE_PASSWORD="<password>"
-    python 03_incremental_load.py
+    uv run fixture/03_incremental_load.py
 
-    python 03_incremental_load.py --spread-over-minutes 5
-    python 03_incremental_load.py --scale 0.1   # 50K rows
+    uv run fixture/03_incremental_load.py --spread-over-minutes 5
+    uv run fixture/03_incremental_load.py --scale 0.1   # 50K rows
 """
 
 import argparse
@@ -40,7 +40,7 @@ from datetime import datetime, timedelta
 try:
     import clickhouse_connect
 except ImportError:
-    print("ERROR: pip install clickhouse-connect")
+    print("ERROR: uv sync")
     raise
 
 BATCH = 5_000

@@ -19,12 +19,12 @@ All timestamps fall in the window 2024-01-01 → 2024-06-01 so there
 is a clear closed historical window for checksum validation.
 
 Usage:
-    export CH_SOURCE_HOST="<gcp_host>"
+    export CH_SOURCE_HOST="<source_host>"
     export CH_SOURCE_PASSWORD="<password>"
-    python 02_initial_load.py
+    uv run fixture/02_initial_load.py
 
     # Or pass explicitly:
-    python 02_initial_load.py --host <gcp_host> --password <pw>
+    uv run fixture/02_initial_load.py --host <source_host> --password <pw>
 """
 
 import argparse
@@ -36,7 +36,7 @@ from datetime import datetime, timedelta
 try:
     import clickhouse_connect
 except ImportError:
-    print("ERROR: pip install clickhouse-connect")
+    print("ERROR: uv sync")
     raise
 
 BATCH = 10_000  # rows per insert batch
@@ -226,7 +226,7 @@ def main():
     print(f"    --window-start '2024-01-01 00:00:00'")
     print(f"    --window-end   '2024-06-01 00:00:00'")
     print("\n  Next: record now() as your Phase 1 migration anchor,")
-    print("  then run: python ch_migrate.py --service <name>")
+    print("  then run: uv run ch_migrate.py --service <name>")
 
 if __name__ == "__main__":
     main()

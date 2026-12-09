@@ -1,7 +1,7 @@
 # Fixture
 
 Self-contained test setup for the migration toolkit. Requires two live
-ClickHouse Cloud services (one on GCP, one on AWS).
+ClickHouse Cloud services (any cloud or region, either direction).
 
 See the **Test fixture** section in the root `README.md` for the full walkthrough.
 

@@ -7,12 +7,12 @@
 #
 # To use: set no CI/CD variables required for lint-only.
 # For integration tests against real services, set:
-#   CH_GCP_HOST, CH_GCP_PASSWORD, CH_AWS_HOST, CH_AWS_PASSWORD
+#   CH_SOURCE_HOST, CH_SOURCE_PASSWORD, CH_TARGET_HOST, CH_TARGET_PASSWORD
 # in GitLab → Settings → CI/CD → Variables (masked + protected).
 # ============================================================
 
 default:
-  image: python:3.11-slim
+  image: ghcr.io/astral-sh/uv:python3.11-bookworm-slim
 
 stages:
   - lint
@@ -23,15 +23,16 @@ stages:
 syntax-check:
   stage: lint
   script:
-    - pip install clickhouse-connect --quiet
+    - uv sync --locked --quiet
     - echo "Checking syntax..."
-    - python -m py_compile ch_migrate.py   && echo "✓ ch_migrate.py"
-    - python -m py_compile ch_setup.py     && echo "✓ ch_setup.py"
-    - python -m py_compile ch_validate.py  && echo "✓ ch_validate.py"
-    - python -m py_compile ch_status.py    && echo "✓ ch_status.py"
-    - python -m py_compile fixture/02_initial_load.py      && echo "✓ fixture/02_initial_load.py"
-    - python -m py_compile fixture/03_incremental_load.py  && echo "✓ fixture/03_incremental_load.py"
-    - python -m py_compile fixture/04_verify_fixture.py    && echo "✓ fixture/04_verify_fixture.py"
+    - uv run python -m py_compile ch_common.py   && echo "✓ ch_common.py"
+    - uv run python -m py_compile ch_migrate.py   && echo "✓ ch_migrate.py"
+    - uv run python -m py_compile ch_setup.py     && echo "✓ ch_setup.py"
+    - uv run python -m py_compile ch_validate.py  && echo "✓ ch_validate.py"
+    - uv run python -m py_compile ch_status.py    && echo "✓ ch_status.py"
+    - uv run python -m py_compile fixture/02_initial_load.py      && echo "✓ fixture/02_initial_load.py"
+    - uv run python -m py_compile fixture/03_incremental_load.py  && echo "✓ fixture/03_incremental_load.py"
+    - uv run python -m py_compile fixture/04_verify_fixture.py    && echo "✓ fixture/04_verify_fixture.py"
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push"'
 
@@ -57,20 +58,18 @@ secret-scan:
 #
 # Uncomment and configure if you want CI to run the fixture
 # against real ClickHouse Cloud services. Requires setting
-# CH_GCP_HOST, CH_GCP_PASSWORD, CH_AWS_HOST, CH_AWS_PASSWORD
+# CH_SOURCE_HOST, CH_SOURCE_PASSWORD, CH_TARGET_HOST, CH_TARGET_PASSWORD
 # as masked CI/CD variables in GitLab.
 #
 # integration-fixture:
 #   stage: test
 #   script:
-#     - pip install clickhouse-connect --quiet
-#     - export CH_SOURCE_HOST="$CH_GCP_HOST"
-#     - export CH_SOURCE_PASSWORD="$CH_GCP_PASSWORD"
+#     - uv sync --locked --quiet
 #     - |
-#       python ch_setup.py --service ci-test \
+#       uv run ch_setup.py --service ci-test \
 #         --from-json fixture/app_db_test_config.json \
 #         --non-interactive
-#     - python ch_migrate.py --service ci-test --dry-run
+#     - uv run ch_migrate.py --service ci-test --dry-run
 #   rules:
 #     - if: '$CI_COMMIT_BRANCH == "main"'
 #   environment: ci

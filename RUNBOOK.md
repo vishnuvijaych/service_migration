@@ -3,58 +3,61 @@
 ## 1. Install
 
 ```bash
-pip install -r requirements.txt
+uv sync
 ```
 
 ## 2. Set credentials
 
-Passwords never go into git. Set them as environment variables before running anything:
+Passwords never go into git. Copy the template and fill it in (`.env` is gitignored):
 
 ```bash
-export CH_GCP_PASSWORD="your_gcp_service_password"
-export CH_AWS_PASSWORD="your_aws_service_password"
+cp .env.example .env
 ```
 
-Add these to your shell profile (`~/.zshrc` or `~/.bash_profile`) so they persist across sessions.
+Then run every command with `uv run --env-file .env …`, or export the variables yourself:
+`CH_SOURCE_PASSWORD` and `CH_TARGET_PASSWORD`, plus `CH_BACKUP_*` for `backup_restore`.
 
 ## 3. Configure your service
 
 ```bash
-python ch_setup.py --service my-service
+uv run ch_setup.py --service my-service
 ```
 
-This prompts for hostnames, credentials, and database. Tests both connections. Auto-detects which tables have no timestamp column (static tables). Saves `services/my-service.json` — this file is excluded from git.
+This prompts for hostnames, credentials, database, and the Phase 1 method (`remote_secure` or `backup_restore`). Tests both connections. Auto-detects which tables have no timestamp column (static tables). Saves `services/my-service.json` — this file is excluded from git.
 
 ## 4. Check status any time
 
 ```bash
-python ch_status.py                  # all services
-python ch_status.py my-service       # one service with detail
+uv run ch_status.py                  # all services
+uv run ch_status.py my-service       # one service with detail
 ```
 
 ## 5. Migrate
 
 ```bash
 # Always dry-run first
-python ch_migrate.py --service my-service --dry-run
+uv run ch_migrate.py --service my-service --dry-run
 
-# Phase 1 — historical migration
-python ch_migrate.py --service my-service
+# Phase 1 — historical migration (method from config)
+uv run ch_migrate.py --service my-service
+
+# ...or force a method for this run
+uv run ch_migrate.py --service my-service --method backup_restore
 
 # Phase 2 — delta catch-up (after enabling dual-write)
-python ch_migrate.py --service my-service --phase2
+uv run ch_migrate.py --service my-service --phase2
 
 # Post-cutover verification
-python ch_migrate.py --service my-service --verify-cutover
+uv run ch_migrate.py --service my-service --verify-cutover
 ```
 
 ## 6. Validate
 
 ```bash
-python ch_validate.py --service my-service
+uv run ch_validate.py --service my-service
 
 # With closed-window checksum
-python ch_validate.py --service my-service \
+uv run ch_validate.py --service my-service \
   --window-start "2024-01-01 00:00:00" \
   --window-end   "2024-06-01 00:00:00"
 ```

@@ -1,7 +1,7 @@
 -- =============================================================
 -- 01_create_schema.sql
 --
--- Run on the SOURCE (GCP) service ONLY.
+-- Run on the SOURCE service ONLY.
 -- Creates two databases, each with 3 tables:
 --
 --   app_db
@@ -15,7 +15,7 @@
 --     dimensions — MergeTree, NO timestamp            (static)
 --
 -- Run with:
---   clickhouse-client --host <gcp_host> --port 9440 --secure \
+--   clickhouse-client --host <source_host> --port 9440 --secure \
 --     --user default --password <pw> \
 --     --multiquery < 01_create_schema.sql
 -- =============================================================

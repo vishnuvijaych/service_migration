@@ -48,9 +48,12 @@ env.bak/
 venv.bak/
 
 # ── Local secrets and env files ──────────────────────────────
+# .env holds live credentials; .env.example is the committed template.
+.env
 .env.local
 .env.*.local
 *.env
+!.env.example
 secrets.json
 credentials.json
 
