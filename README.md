@@ -157,8 +157,10 @@ python ch_migrate.py --service <name> --phase2
 python ch_migrate.py --service <name> --phase2 --confirm-dual-write
 ```
 
-Reads the anchor timestamps saved during Phase 1. Advances bounded windows forward in
-time until lag on all tables falls below the threshold (default: 60s). Saves progress
+Reads the anchor timestamps saved during Phase 1 and copies bounded windows
+`[anchor − buffer, now − 30s)` forward in time until every table's copied window is within
+the threshold (default: 60s) of the target server's clock. Completion is based on window
+position, not on target `max(ts)`, which dual-write keeps fresh even when there's an un-copied gap. Saves progress
 after every pass — safe to interrupt and resume. Static tables are skipped automatically.
 
 ---

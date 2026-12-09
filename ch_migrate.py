@@ -799,6 +799,19 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
 
     MAX_PASSES = 200
     total_pass = 0
+    max_lag    = None
+
+    def server_now() -> datetime:
+        # Target server clock, as naive UTC — avoids operator clock skew (R1-1)
+        epoch = tgt_client.query("SELECT toUnixTimestamp(now())").result_rows[0][0]
+        return datetime.fromtimestamp(epoch, timezone.utc).replace(tzinfo=None)
+
+    def window_lags(now: datetime) -> dict:
+        # Lag = how far each table's copied window trails the present. Target
+        # max(ts) is NOT usable here: under dual-write the target always has
+        # fresh rows, which hid the un-copied gap between Phase 1 and dual-write.
+        return {t: int((now - pos["window_from"]).total_seconds())
+                for t, pos in table_positions.items() if t not in mv_targets}
 
     # ── KeyboardInterrupt handler — save state before exit (R2-3) ───────────
     interrupted = threading.Event()
@@ -814,25 +827,11 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
         while total_pass < MAX_PASSES and not interrupted.is_set():
             total_pass += 1
 
-            # ── Lag check — executed ON target server (R1-1) ─────────────────
-            lags = {}
-            for t, pos in table_positions.items():
-                dc  = pos["delta_column"]
-                lag = server_lag_seconds(tgt_client, database, t, dc)
-                lags[t] = lag if lag is not None else 9999
-                log.info(f"  {t:<40} lag={lags[t]}s")
-
-            max_lag = max(lags.values()) if lags else 0
-            log.info(f"\n[Pass {total_pass}]  max_lag={max_lag:.0f}s  threshold={threshold}s")
-
-            if max_lag <= threshold:
-                log.info(f"  ✓  All tables within threshold. Phase 2 complete.")
-                break
-
             pass_results = []
+            now_utc = server_now()
+            log.info(f"\n[Pass {total_pass}]  server now={now_utc:%Y-%m-%d %H:%M:%S}")
 
             # ── Parallel table workers for Phase 2 (R1-3) ───────────────────
-            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
 
             phase2_tasks = []
             for t, pos in list(table_positions.items()):
@@ -871,10 +870,10 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
                             pass_results.append(asdict(r))
                             if r.status == "ok":
                                 log.info(f"  ✓  {t:<35} {r.target_rows:,} rows  ({r.duration_sec:.1f}s)")
+                                # Advance only on success — a failed window is retried next pass
+                                table_positions[t]["window_from"] = window_to
                             else:
-                                log.error(f"  ✗  {t}  {r.error}")
-                            # Advance window only after worker finishes
-                            table_positions[t]["window_from"] = window_to
+                                log.error(f"  ✗  {t}  {r.error} — window will be retried")
                         except Exception as e:
                             log.error(f"  ✗  {t}  EXCEPTION: {e}")
             elif dry_run:
@@ -888,6 +887,14 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
                     "window_from": pos["window_from"].strftime("%Y-%m-%d %H:%M:%S")}
                 for t, pos in table_positions.items()
             }
+            # Lag is measured after the pass, so the 30s safety cap plus the
+            # pass duration can converge under the threshold.
+            lags    = window_lags(server_now())
+            max_lag = max(lags.values()) if lags else 0
+            for t, lag in lags.items():
+                log.info(f"  {t:<40} window lag={lag}s")
+            log.info(f"  max_lag={max_lag}s  threshold={threshold}s")
+
             run["passes"].append({
                 "pass": total_pass, "max_lag_sec": max_lag,
                 "tables": pass_results,
@@ -896,6 +903,10 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
 
             if dry_run:
                 log.info("  (dry-run — stopping after 1 pass)")
+                break
+
+            if max_lag <= threshold:
+                log.info(f"  ✓  All tables within threshold. Phase 2 complete.")
                 break
 
             if not interrupted.is_set():
@@ -981,18 +992,31 @@ def verify_cutover(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict) -> None:
             log.warning(f"  ⚠  {t}  {lag}s lag — source may still be active")
             issues.append(f"{t}: source still receiving writes ({lag}s)")
 
-    log.info("\n[3] Row count parity")
+    # Post-cutover the target keeps growing and the source doesn't, so compare
+    # only rows up to the source's final timestamp (the cutover point).
+    log.info("\n[3] Row count parity (up to cutover point for live tables)")
     for t in tables:
         try:
-            sc = exact_count(src_client, database, t)
-            tc2 = exact_count(tgt_client, database, t)
+            dc = tbl_cfg.get(t, {}).get("delta_column")
+            cut = None
+            if dc and not tbl_cfg.get(t, {}).get("static"):
+                cut = max_ts_str(src_client, database, t, dc)
+            if cut:
+                w   = f"WHERE {dc} <= '{_q(cut)}'"
+                sc  = src_client.query(f"SELECT count() FROM `{database}`.`{t}` {w}").result_rows[0][0]
+                tc2 = tgt_client.query(f"SELECT count() FROM `{database}`.`{t}` {w}").result_rows[0][0]
+                after = tgt_client.query(
+                    f"SELECT count() FROM `{database}`.`{t}` WHERE {dc} > '{_q(cut)}'").result_rows[0][0]
+            else:
+                sc, tc2, after = exact_count(src_client, database, t), exact_count(tgt_client, database, t), 0
             d   = tc2 - sc
             pct = abs(d) / max(sc, 1) * 100
+            suffix = f"  (+{after:,} post-cutover rows on target, cutover={cut})" if cut else ""
             if pct < 0.01:
-                log.info(f"  ✓  {t:<40} {sc:,}")
+                log.info(f"  ✓  {t:<40} {sc:,}{suffix}")
             else:
-                log.warning(f"  ⚠  {t:<40} src={sc:,} tgt={tc2:,} Δ={d:+,} ({pct:.2f}%)")
-                issues.append(f"{t}: row count delta {pct:.2f}%")
+                log.warning(f"  ⚠  {t:<40} src={sc:,} tgt={tc2:,} Δ={d:+,} ({pct:.2f}%){suffix}")
+                issues.append(f"{t}: row count delta {pct:.2f}% up to cutover point")
         except Exception as e:
             log.warning(f"  ?  {t}: {e}")
 

@@ -361,7 +361,7 @@ def run_validation(service: str, cfg: dict, window_start: str, window_end: str,
         if not dc or tc_cfg.get("static"): continue
         if t not in tables_src: continue
         lg = lag_seconds(src, database, t, dc)
-        frozen = lg is not None and lg > 300
+        frozen = lg is not None and lg > 120  # same threshold as ch_migrate --verify-cutover
         freeze_check[t] = {"lag_seconds": lg, "frozen": frozen}
         out(ok(f"  {t}: frozen ({lg}s since last write)") if frozen
             else warn(f"  {t}: {lg}s lag — source may still be active"))
