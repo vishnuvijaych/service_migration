@@ -25,6 +25,7 @@ Usage:
     uv run ch_migrate.py --service alpha --truncate-target # Phase 1 re-run
     uv run ch_migrate.py --service alpha --phase2          # Phase 2 catch-up
     uv run ch_migrate.py --service alpha --phase2 --confirm-dual-write  # non-interactive
+    uv run ch_migrate.py --service alpha --phase2 --dual-write-start "2026-01-01 12:00:00"
     uv run ch_migrate.py --service alpha --verify-cutover  # post-cutover checks
     uv run ch_migrate.py --service alpha --list-runs       # past runs
 """
@@ -231,14 +232,37 @@ def server_lag_seconds(client, database: str, table: str, col: str) -> Optional[
         return None
 
 def max_ts_str(client, database: str, table: str, col: str) -> Optional[str]:
-    """Return max(col) as a string for storing as anchor, or None if table is empty."""
+    """
+    Return max(col) as a string for storing as anchor, or None if table is empty.
+    Formatted by the server with toString(), i.e. in the column's own timezone —
+    the same timezone ClickHouse uses when it parses the string back in a WHERE
+    clause. Python's str() of a tz-aware datetime appends "+05:00", which
+    ClickHouse can't parse as a DateTime literal.
+    """
     try:
         v = client.query(f"""
-            SELECT max({col}) FROM `{_q(database)}`.`{_q(table)}`
+            SELECT if(count() = 0, NULL, toString(max({col})))
+            FROM `{_q(database)}`.`{_q(table)}`
         """).result_rows[0][0]
-        return str(v) if v else None
+        return v or None
     except Exception:
         return None
+
+def parse_ts(raw: str) -> datetime:
+    """Parse 'YYYY-MM-DD HH:MM:SS[.fff]' (as stored in config) to a naive datetime."""
+    return datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S")
+
+def mv_source_tables(client, database: str) -> dict[str, list[str]]:
+    """Map each table that feeds a materialized view to the MVs it triggers."""
+    try:
+        rows = client.query(f"""
+            SELECT name, arrayFilter(x -> x != '', dependencies_table)
+            FROM system.tables
+            WHERE database='{_q(database)}' AND length(dependencies_table) > 0
+        """).result_rows
+        return {name: list(deps) for name, deps in rows if deps}
+    except Exception:
+        return {}
 
 def active_mutations(client, database: str) -> list[dict]:
     rows = client.query(f"""
@@ -770,6 +794,9 @@ def phase1(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
         # Save anchors to config immediately (R2-1) — before any data moves
         if not dry_run:
             cfg["anchors"] = anchors
+            # A dual-write start recorded against older anchors no longer applies
+            if cfg.pop("dual_write_start", None):
+                log.info(f"  Cleared previous dual_write_start (new anchors).")
             save_cfg(service, cfg)
             log.info(f"  Anchors saved to config.")
 
@@ -924,8 +951,48 @@ def phase1(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
 
 # ── Phase 2 ────────────────────────────────────────────────────────────────────
 
+def resolve_dual_write_start(cfg: dict, override: Optional[str], now_utc: datetime,
+                             dry_run: bool, interactive: bool) -> datetime:
+    """
+    The point from which every write already reaches BOTH services. Phase 2 copies
+    only up to here: rows after it arrived on the target through dual-write, and
+    re-copying them would fire target MVs a second time and duplicate rows in
+    ReplacingMergeTree tables until merge.
+
+    Erring late is safe (some dual-written rows are re-copied); erring early loses
+    rows, so the default is "now" — dual-write was just confirmed to be active.
+    """
+    if override:
+        dws = parse_ts(override)
+        if dws > now_utc:
+            log.error(f"ABORT: --dual-write-start {override} is in the future (server now "
+                      f"{now_utc:%Y-%m-%d %H:%M:%S} UTC). Enable dual-write first.")
+            sys.exit(1)
+        log.info(f"  Dual-write start: {dws:%Y-%m-%d %H:%M:%S} UTC  (--dual-write-start)")
+        return dws
+    if cfg.get("dual_write_start"):
+        dws = parse_ts(cfg["dual_write_start"])
+        log.info(f"  Dual-write start: {dws:%Y-%m-%d %H:%M:%S} UTC  (saved by an earlier Phase 2 run)")
+        return dws
+    default = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+    if interactive and not dry_run:
+        print("\n     When were ALL writers dual-writing? (UTC, YYYY-MM-DD HH:MM:SS)")
+        print("     Too early loses rows; too late only re-copies some. Enter = now.")
+        ans = input(f"     Dual-write start [{default}]: ").strip()
+        if ans:
+            dws = min(parse_ts(ans), now_utc)
+            log.info(f"  Dual-write start: {dws:%Y-%m-%d %H:%M:%S} UTC  (entered)")
+            return dws
+    elif not dry_run:
+        log.warning("  ⚠  No --dual-write-start given — using now. If dual-write started earlier,")
+        log.warning("     rows written since then are re-copied (MV double count / temporary")
+        log.warning("     Replacing duplicates). Pass --dual-write-start to avoid that.")
+    log.info(f"  Dual-write start: {default} UTC  (now)")
+    return now_utc
+
 def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
-           dry_run: bool, confirm: bool = False) -> dict:
+           dry_run: bool, confirm: bool = False,
+           dual_write_start: Optional[str] = None) -> dict:
 
     anchors  = cfg.get("anchors", {})
     tbl_cfg  = cfg.get("tables",  {})
@@ -933,9 +1000,10 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
     database = src.database
 
     window_h  = mig.get("delta_window_hours",  1)
-    threshold = mig.get("lag_threshold_sec",  60)
     workers   = mig.get("table_workers",       5)
     buffer_h  = mig.get("anchor_safety_buffer_hours", 1)  # R1-4
+    MAX_TABLE_FAILURES = 5   # consecutive failed windows before Phase 2 gives up
+    SAFETY_SEC         = 30  # never copy rows newer than server now() − 30s
 
     if not anchors:
         log.error("No anchors found. Run Phase 1 first.")
@@ -950,7 +1018,6 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
     log.info(f"  Source        : {src.host}  [{database}]")
     log.info(f"  Target        : {tgt.host}  [{tgt.database}]")
     log.info(f"  Window size   : {window_h}h")
-    log.info(f"  Lag threshold : {threshold}s")
     log.info(f"  Anchor buffer : {buffer_h}h")
     log.info(f"  Workers       : {workers}")
     log.info(f"  Transfer      : remoteSecure() (target pulls each window from source)")
@@ -981,11 +1048,25 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
         log.warning(f"  ⚠  New tables on source since Phase 1 (not in anchors): {new_tbls}")
         log.warning(f"     These tables exist on source but NOT on target. Run ch_validate.py after cutover.")
 
+    def server_now() -> datetime:
+        # Target server clock, as naive UTC — avoids operator clock skew (R1-1)
+        epoch = tgt_client.query("SELECT toUnixTimestamp(now())").result_rows[0][0]
+        return datetime.fromtimestamp(epoch, timezone.utc).replace(tzinfo=None)
+
+    # Phase 2 closes the gap [anchor − buffer, dual-write start). Everything after
+    # the dual-write start is already on the target.
+    dws = resolve_dual_write_start(cfg, dual_write_start, server_now(), dry_run,
+                                   interactive=not confirm)
+    if not dry_run:
+        cfg["dual_write_start"] = dws.strftime("%Y-%m-%d %H:%M:%S")
+        save_cfg(service, cfg)
+
     run = {
         "service": service, "phase": "phase2_delta",
         "started_at": ts, "finished_at": None, "status": "running",
         "dry_run": dry_run, "source_host": src.host, "target_host": tgt.host,
         "database": database, "log_file": str(log_path),
+        "dual_write_start": dws.strftime("%Y-%m-%d %H:%M:%S"),
         "passes": [], "window_positions": {}, "summary": {},
     }
 
@@ -1001,14 +1082,14 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
         raw = anchor_info.get("anchor_ts", "1970-01-01 00:00:00")
         dc  = anchor_info["delta_column"]
         try:
-            anchor_dt = datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S")
+            anchor_dt = parse_ts(raw)
             # Apply safety buffer — start catch-up buffer_h hours before anchor
             window_start = anchor_dt - timedelta(hours=buffer_h)
             table_positions[t] = {
                 "delta_column": dc,
                 "window_from":  window_start,
             }
-            log.info(f"  {t:<40} from {window_start.strftime('%Y-%m-%d %H:%M:%S')}  (anchor={raw}, buffer={buffer_h}h)")
+            log.info(f"  {t:<40} [{window_start:%Y-%m-%d %H:%M:%S} → {dws:%Y-%m-%d %H:%M:%S})  (anchor={raw}, buffer={buffer_h}h)")
         except Exception as e:
             log.warning(f"  Cannot parse anchor for {t}: {e} — skipping")
 
@@ -1023,21 +1104,34 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
     for t, r in replacing_map.items():
         log.info(f"  {t:<40} {'Replacing — dedup handles overlap' if r else 'MergeTree — idempotent window delete'}")
 
-    MAX_PASSES = 200
+    # Re-inserting a window fires the target's MVs again; deleting the window from
+    # the source table doesn't undo what the MV already wrote. The anchor buffer is
+    # copied twice (Phase 1 + Phase 2), so MV targets over-count for that period.
+    mv_sources = {t: mvs for t, mvs in mv_source_tables(tgt_client, database).items()
+                  if t in table_positions}
+    if mv_sources and buffer_h > 0:
+        log.warning("\n  ⚠  These tables feed materialized views on the target:")
+        for t, mvs in mv_sources.items():
+            log.warning(f"       {t}  →  {', '.join(mvs)}")
+        log.warning(f"     Rows in the {buffer_h}h anchor buffer were already copied by Phase 1,")
+        log.warning(f"     so these MVs will count them twice. Either set")
+        log.warning(f"     migration.anchor_safety_buffer_hours to 0, or rebuild those MV targets")
+        log.warning(f"     for the buffer period after Phase 2.")
+
+    copy_tables = [t for t in table_positions if t not in mv_targets]
+    for t in table_positions:
+        if t in mv_targets:
+            log.info(f"  ~  {t}  MV target — skipped")
+
+    def remaining(t: str) -> float:
+        return max(0.0, (dws - table_positions[t]["window_from"]).total_seconds())
+
+    # Enough passes for the largest gap at one window per pass, plus retries
+    gap_h      = max((remaining(t) / 3600 for t in copy_tables), default=0)
+    MAX_PASSES = int(gap_h / window_h) + 1 + MAX_TABLE_FAILURES * 2 + 100
     total_pass = 0
-    max_lag    = None
-
-    def server_now() -> datetime:
-        # Target server clock, as naive UTC — avoids operator clock skew (R1-1)
-        epoch = tgt_client.query("SELECT toUnixTimestamp(now())").result_rows[0][0]
-        return datetime.fromtimestamp(epoch, timezone.utc).replace(tzinfo=None)
-
-    def window_lags(now: datetime) -> dict:
-        # Lag = how far each table's copied window trails the present. Target
-        # max(ts) is NOT usable here: under dual-write the target always has
-        # fresh rows, which hid the un-copied gap between Phase 1 and dual-write.
-        return {t: int((now - pos["window_from"]).total_seconds())
-                for t, pos in table_positions.items() if t not in mv_targets}
+    failures   = {t: 0 for t in copy_tables}
+    gave_up    = []
 
     # ── KeyboardInterrupt handler — save state before exit (R2-3) ───────────
     interrupted = threading.Event()
@@ -1051,28 +1145,27 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
 
     try:
         while total_pass < MAX_PASSES and not interrupted.is_set():
-            total_pass += 1
+            pending = [t for t in copy_tables if remaining(t) > 0]
+            if not pending:
+                log.info(f"\n  ✓  All tables copied up to dual-write start. Phase 2 complete.")
+                break
 
+            total_pass += 1
             pass_results = []
             now_utc = server_now()
-            log.info(f"\n[Pass {total_pass}]  server now={now_utc:%Y-%m-%d %H:%M:%S}")
+            cap     = min(dws, now_utc - timedelta(seconds=SAFETY_SEC))
+            log.info(f"\n[Pass {total_pass}]  server now={now_utc:%Y-%m-%d %H:%M:%S}  "
+                     f"copy up to={cap:%Y-%m-%d %H:%M:%S}")
 
             # ── Parallel table workers for Phase 2 (R1-3) ───────────────────
-
             phase2_tasks = []
-            for t, pos in list(table_positions.items()):
-                if t in mv_targets:
-                    log.info(f"  ~  {t}  MV target — skipped")
-                    continue
+            for t in pending:
+                pos         = table_positions[t]
                 dc          = pos["delta_column"]
                 window_from = pos["window_from"]
-                window_to   = window_from + timedelta(hours=window_h)
-                cap         = now_utc - timedelta(seconds=30)
-                if window_to > cap:
-                    window_to = cap
+                window_to   = min(window_from + timedelta(hours=window_h), cap)
                 if window_from >= window_to:
-                    log.info(f"  ~  {t}  caught up to present")
-                    continue
+                    continue   # dual-write start is in the last 30s — wait for it
                 wf_str = window_from.strftime("%Y-%m-%d %H:%M:%S")
                 wt_str = window_to.strftime("%Y-%m-%d %H:%M:%S")
                 phase2_tasks.append((t, dc, wf_str, wt_str, window_to))
@@ -1094,14 +1187,19 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
                         try:
                             r = future.result()
                             pass_results.append(asdict(r))
-                            if r.status == "ok":
-                                log.info(f"  ✓  {t:<35} {r.target_rows:,} rows  ({r.duration_sec:.1f}s)")
-                                # Advance only on success — a failed window is retried next pass
-                                table_positions[t]["window_from"] = window_to
-                            else:
-                                log.error(f"  ✗  {t}  {r.error} — window will be retried")
+                            ok = r.status == "ok"
+                            err = r.error
                         except Exception as e:
-                            log.error(f"  ✗  {t}  EXCEPTION: {e}")
+                            ok, err = False, f"EXCEPTION: {e}"
+                        if ok:
+                            log.info(f"  ✓  {t:<35} {r.target_rows:,} rows  ({r.duration_sec:.1f}s)")
+                            # Advance only on success — a failed window is retried next pass
+                            table_positions[t]["window_from"] = window_to
+                            failures[t] = 0
+                        else:
+                            failures[t] += 1
+                            log.error(f"  ✗  {t}  {err} — failure {failures[t]}/{MAX_TABLE_FAILURES}, "
+                                      f"window will be retried")
             elif dry_run:
                 for t, dc, wf_str, wt_str, window_to in phase2_tasks:
                     log.info(f"  [DRY-RUN] {t}  [{wf_str} → {wt_str}]")
@@ -1113,45 +1211,47 @@ def phase2(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict,
                     "window_from": pos["window_from"].strftime("%Y-%m-%d %H:%M:%S")}
                 for t, pos in table_positions.items()
             }
-            # Lag is measured after the pass, so the 30s safety cap plus the
-            # pass duration can converge under the threshold.
-            lags    = window_lags(server_now())
-            max_lag = max(lags.values()) if lags else 0
-            for t, lag in lags.items():
-                log.info(f"  {t:<40} window lag={lag}s")
-            log.info(f"  max_lag={max_lag}s  threshold={threshold}s")
-
+            left = {t: int(remaining(t)) for t in copy_tables if remaining(t) > 0}
+            for t, sec in left.items():
+                log.info(f"  {t:<40} {sec / 3600:.1f}h left to dual-write start")
             run["passes"].append({
-                "pass": total_pass, "max_lag_sec": max_lag,
+                "pass": total_pass, "remaining_sec": left,
                 "tables": pass_results,
             })
             save_run(service, ts, run)  # checkpoint after every pass (R2-3)
+
+            gave_up = [t for t, n in failures.items() if n >= MAX_TABLE_FAILURES]
+            if gave_up:
+                log.error(f"  ✗  {gave_up}: {MAX_TABLE_FAILURES} consecutive failed windows — stopping.")
+                break
 
             if dry_run:
                 log.info("  (dry-run — stopping after 1 pass)")
                 break
 
-            if max_lag <= threshold:
-                log.info(f"  ✓  All tables within threshold. Phase 2 complete.")
-                break
-
-            if not interrupted.is_set():
-                log.info(f"  Sleeping 30s...")
-                time.sleep(30)
+            # Only wait when the 30s safety margin is what stopped us
+            if not phase2_tasks and left and not interrupted.is_set():
+                log.info(f"  Dual-write start is under {SAFETY_SEC}s old — sleeping {SAFETY_SEC}s...")
+                time.sleep(SAFETY_SEC)
 
     finally:
         # Save final state regardless of how we exit (R2-3)
+        left = {t: int(remaining(t)) for t in copy_tables if remaining(t) > 0}
         run["finished_at"] = datetime.now(timezone.utc).isoformat()
         if interrupted.is_set():
             run["status"] = "interrupted"
             log.warning("  Phase 2 interrupted. Window positions saved.")
             log.warning(f"  Re-run Phase 2 to resume — windows will advance from where they left off.")
-        elif total_pass >= MAX_PASSES:
+        elif gave_up:
             run["status"] = "failed"
-            log.error(f"  Max passes ({MAX_PASSES}) reached without closing lag.")
+            run["summary"] = {"total_passes": total_pass, "failed_tables": gave_up}
+        elif left and not dry_run:
+            run["status"] = "failed"
+            log.error(f"  Max passes ({MAX_PASSES}) reached with tables still behind: {list(left)}")
         else:
             run["status"] = "ok"
-            run["summary"] = {"total_passes": total_pass, "final_max_lag_sec": max_lag}
+            run["summary"] = {"total_passes": total_pass,
+                              "dual_write_start": dws.strftime("%Y-%m-%d %H:%M:%S")}
 
         save_run(service, ts, run)
         signal.signal(signal.SIGINT,  signal.SIG_DFL)
@@ -1220,6 +1320,8 @@ def verify_cutover(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict) -> None:
 
     # Post-cutover the target keeps growing and the source doesn't, so compare
     # only rows up to the source's final timestamp (the cutover point).
+    # ReplacingMergeTree tables hold overlap duplicates on the target until they
+    # merge, so count them with FINAL (logical rows) on both sides.
     log.info("\n[3] Row count parity (up to cutover point for live tables)")
     for t in tables:
         try:
@@ -1227,14 +1329,19 @@ def verify_cutover(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict) -> None:
             cut = None
             if dc and not tbl_cfg.get(t, {}).get("static"):
                 cut = max_ts_str(src_client, database, t, dc)
+            fin = " FINAL" if is_replacing(tgt_client, database, t) else ""
+
+            def cnt(client, where=""):
+                return client.query(
+                    f"SELECT count() FROM `{database}`.`{t}`{fin} {where}").result_rows[0][0]
+
             if cut:
-                w   = f"WHERE {dc} <= '{_q(cut)}'"
-                sc  = src_client.query(f"SELECT count() FROM `{database}`.`{t}` {w}").result_rows[0][0]
-                tc2 = tgt_client.query(f"SELECT count() FROM `{database}`.`{t}` {w}").result_rows[0][0]
-                after = tgt_client.query(
-                    f"SELECT count() FROM `{database}`.`{t}` WHERE {dc} > '{_q(cut)}'").result_rows[0][0]
+                w     = f"WHERE {dc} <= '{_q(cut)}'"
+                sc    = cnt(src_client, w)
+                tc2   = cnt(tgt_client, w)
+                after = cnt(tgt_client, f"WHERE {dc} > '{_q(cut)}'")
             else:
-                sc, tc2, after = exact_count(src_client, database, t), exact_count(tgt_client, database, t), 0
+                sc, tc2, after = cnt(src_client), cnt(tgt_client), 0
             d   = tc2 - sc
             pct = abs(d) / max(sc, 1) * 100
             suffix = f"  (+{after:,} post-cutover rows on target, cutover={cut})" if cut else ""
@@ -1244,7 +1351,9 @@ def verify_cutover(service: str, src: ConnCfg, tgt: ConnCfg, cfg: dict) -> None:
                 log.warning(f"  ⚠  {t:<40} src={sc:,} tgt={tc2:,} Δ={d:+,} ({pct:.2f}%){suffix}")
                 issues.append(f"{t}: row count delta {pct:.2f}% up to cutover point")
         except Exception as e:
-            log.warning(f"  ?  {t}: {e}")
+            # A parity check that didn't run is not a pass
+            log.error(f"  ✗  {t}: parity check failed — {e}")
+            issues.append(f"{t}: parity check error: {e}")
 
     # Save cutover verification run record (R2-5)
     cutover_run = {
@@ -1292,6 +1401,9 @@ def main():
                    help="Phase 1 transfer method (overrides migration.method in config)")
     p.add_argument("--new-backup", action="store_true",
                    help="backup_restore: take a fresh backup instead of reusing the last one")
+    p.add_argument("--dual-write-start", metavar="'YYYY-MM-DD HH:MM:SS'",
+                   help="Phase 2: UTC time from which ALL writers were dual-writing. "
+                        "Phase 2 copies up to here. Default: now (saved for re-runs).")
     args = p.parse_args()
 
     if args.verbose:
@@ -1320,7 +1432,8 @@ def main():
     if args.phase2:
         phase2(args.service, src, tgt, cfg,
                dry_run=args.dry_run,
-               confirm=args.confirm_dual_write)
+               confirm=args.confirm_dual_write,
+               dual_write_start=args.dual_write_start)
         return
 
     method = args.method or cfg.get("migration", {}).get("method", "remote_secure")
