@@ -27,7 +27,7 @@ Usage:
 import argparse
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -106,8 +106,16 @@ def get_engine_full(c, db, table) -> str:
     rows = c.query(f"SELECT engine_full FROM system.tables WHERE database='{db}' AND name='{table}'").result_rows
     return rows[0][0] if rows else "?"
 
-def count(c, db, table) -> int:
-    return c.query(f"SELECT count() FROM `{db}`.`{table}`").result_rows[0][0]
+def is_replacing(c, db, table) -> bool:
+    return "Replacing" in get_engine_full(c, db, table)
+
+def count(c, db, table, where: str = "") -> int:
+    """
+    Logical row count. ReplacingMergeTree tables can hold not-yet-merged
+    duplicates from the Phase 1/Phase 2 overlap, so they're counted with FINAL.
+    """
+    fin = " FINAL" if is_replacing(c, db, table) else ""
+    return c.query(f"SELECT count() FROM `{db}`.`{table}`{fin} {where}").result_rows[0][0]
 
 def col_exists(c, db, table, col) -> bool:
     return c.query(f"""
@@ -269,19 +277,39 @@ def run_validation(service: str, cfg: dict, window_start: str, window_end: str,
         else:
             out(warn("\n[A4] Checksum — skipped  (pass --window-start / --window-end to enable)"))
 
-        # ── A5: Lag ──────────────────────────────────────────────────────────
-        out(hdr("[A5] Replication lag"))
-        lag_check = {}
-        for t, tc_cfg in tbl_cfg.items():
-            dc = tc_cfg.get("delta_column")
-            if not dc or tc_cfg.get("static"): continue
-            if t not in tables_tgt: continue
-            lg = lag_seconds(tgt, database, t, dc)
-            status = "ok" if lg is not None and lg < 60 else "warn"
-            lag_check[t] = {"lag_seconds": lg, "status": status}
-            sym = ok if status == "ok" else warn
-            out(sym(f"  {t}: lag = {lg}s  {'✓' if status == 'ok' else '⚠ > 60s threshold'}"))
-        checks["lag"] = lag_check
+        # ── A5: Phase 2 gap ──────────────────────────────────────────────────
+        # Target max(ts) vs now() says nothing under dual-write: the target always
+        # has fresh rows. What matters is that the gap Phase 2 copies —
+        # [anchor − buffer, dual-write start) — matches the source.
+        gap_check = {}
+        dws       = cfg.get("dual_write_start")
+        buffer_h  = cfg.get("migration", {}).get("anchor_safety_buffer_hours", 1)
+        if not dws:
+            out(warn("\n[A5] Phase 2 gap — skipped (no dual_write_start yet; run Phase 2 first)"))
+        else:
+            out(hdr(f"[A5] Phase 2 gap  [anchor − {buffer_h}h → dual-write start {dws})"))
+            for t, a in cfg.get("anchors", {}).items():
+                if tbl_cfg.get(t, {}).get("static") or t not in tables_tgt:
+                    continue
+                dc = a["delta_column"]
+                g_from = (datetime.strptime(a["anchor_ts"][:19], "%Y-%m-%d %H:%M:%S")
+                          - timedelta(hours=buffer_h)).strftime("%Y-%m-%d %H:%M:%S")
+                w = f"WHERE {dc} >= '{g_from}' AND {dc} < '{dws}'"
+                try:
+                    sc, tc2 = count(src, database, t, w), count(tgt, database, t, w)
+                except Exception as e:
+                    gap_check[t] = {"status": "failed", "error": str(e)}
+                    out(fail(f"  {t}: gap check error — {e}"))
+                    errors.append(f"Phase 2 gap check error {t}: {e}")
+                    continue
+                status = "ok" if sc == tc2 else "failed"
+                gap_check[t] = {"from": g_from, "to": dws, "source": sc, "target": tc2, "status": status}
+                if status == "ok":
+                    out(ok(f"  {t:<40} {sc:>14,}"))
+                else:
+                    out(fail(f"  {t:<40} src={sc:,} tgt={tc2:,} Δ={tc2 - sc:+,}"))
+                    errors.append(f"Phase 2 gap mismatch {t}: src={sc:,} tgt={tc2:,}")
+        checks["phase2_gap"] = gap_check
 
         # ── A6: Static tables present ────────────────────────────────────────
         out(hdr("[A6] Static tables"))

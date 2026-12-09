@@ -104,7 +104,6 @@ def run_wizard(service: str, from_json: str | None) -> None:
         "migration": existing.get("migration", {
             "table_workers":              5,
             "delta_window_hours":         1,
-            "lag_threshold_sec":          60,
             "anchor_safety_buffer_hours": 1,
         }),
         "tables":  existing.get("tables",  {}),   # per-table overrides
@@ -145,7 +144,6 @@ def run_wizard(service: str, from_json: str | None) -> None:
         print("\nMIGRATION settings:")
         cfg["migration"]["table_workers"]             = int(ask("Parallel table workers",          str(cfg["migration"]["table_workers"])))
         cfg["migration"]["delta_window_hours"]        = int(ask("Delta window size (hours)",        str(cfg["migration"]["delta_window_hours"])))
-        cfg["migration"]["lag_threshold_sec"]         = int(ask("Lag threshold to stop catch-up (sec)", str(cfg["migration"]["lag_threshold_sec"])))
         cfg["migration"]["anchor_safety_buffer_hours"]= int(ask("Anchor safety buffer (hours before anchor)", str(cfg["migration"]["anchor_safety_buffer_hours"])))
         cfg["notes"] = ask("Notes (optional)", cfg.get("notes", ""))
 
