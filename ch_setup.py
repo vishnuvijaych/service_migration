@@ -122,6 +122,7 @@ def run_wizard(service: str, from_json: str | None) -> None:
             "target_role_arn":   "",
             "azure_container":   "",
             "poll_interval_sec": 30,
+            "max_wait_hours":    24,
         }),
         "tables":  existing.get("tables",  {}),   # per-table overrides
         "anchors": existing.get("anchors", {}),   # populated at Phase 1 start
@@ -164,7 +165,7 @@ def run_wizard(service: str, from_json: str | None) -> None:
 
         if method == "backup_restore":
             bk = cfg["backup"]
-            print("\nBACKUP storage (secrets come from env vars, never this file):")
+            print("\nBACKUP storage (set secrets as env vars — they override any in this file):")
             print("    CH_BACKUP_ACCESS_KEY_ID / CH_BACKUP_SECRET_ACCESS_KEY  (S3 keys or GCS HMAC)")
             print("    CH_BACKUP_AZURE_CONNECTION_STRING                       (Azure)")
             bk["storage"] = ask("Storage (s3 / gcs / azure)", bk.get("storage", "s3"))

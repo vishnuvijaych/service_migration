@@ -74,7 +74,7 @@ as environment variables (or in `.env`, see `.env.example`):
 
 | Variable | Used for |
 |---|---|
-| `CH_SOURCE_PASSWORD` / `CH_TARGET_PASSWORD` | Service passwords. Override `password` in the config when set. |
+| `CH_SOURCE_PASSWORD` / `CH_TARGET_PASSWORD` | Service passwords. Override `password` in the config when set. The old `CH_GCP_PASSWORD` / `CH_AWS_PASSWORD` still work, with a deprecation warning. |
 | `CH_BACKUP_ACCESS_KEY_ID` / `CH_BACKUP_SECRET_ACCESS_KEY` | `backup_restore` with S3 access keys or GCS HMAC keys |
 | `CH_BACKUP_AZURE_CONNECTION_STRING` | `backup_restore` with Azure Blob Storage |
 
@@ -150,8 +150,19 @@ so re-run starts clean without `--truncate-target`.
 
 **If Phase 1 fails partway through (`backup_restore`):** a completed (or still-running) backup
 is reused on re-run together with the anchors recorded for it, so Phase 2 still covers
-everything written after the snapshot. `RESTORE` refuses non-empty target tables; if a restore
-failed partway, re-run with `--truncate-target`. Use `--new-backup` to discard the old snapshot.
+everything written after the snapshot. A backup is not reused if any later Phase 1 run
+recorded new anchors, or if `backup.storage` / `url` / `azure_container` changed. `RESTORE`
+refuses non-empty target tables; if a restore failed partway, re-run with `--truncate-target`.
+Use `--new-backup` to discard the old snapshot. A table that is missing or empty on the
+target after the restore fails Phase 1. A backup or restore still running after
+`backup.max_wait_hours` (default 24) stops Phase 1; re-run to resume waiting.
+
+**Target already has data:** Phase 1 can truncate target tables (`--truncate-target`, and
+for `remote_secure` also resume and failure cleanup). Since the direction is no longer
+implied by hostnames, a run that finds data on the target asks you to type the target
+hostname. In non-interactive runs, pass `--confirm-target-host <target_host>`. Phase 1 also
+saves the source and target it ran with. Phase 2 and `--verify-cutover` abort if the config
+no longer matches, so a source/target swap can't make Phase 2 delete production rows.
 
 **For a complete fresh restart:**
 ```bash
@@ -296,7 +307,8 @@ uv run ch_migrate.py --service <name> --list-runs
     "source_role_arn": "",
     "target_role_arn": "",
     "azure_container": "",
-    "poll_interval_sec": 30
+    "poll_interval_sec": 30,
+    "max_wait_hours": 24
   },
   "tables": {
     "events": { "static": false, "delta_column": "created_at" },
@@ -318,7 +330,9 @@ uv run ch_migrate.py --service <name> --list-runs
 | `backup.storage` | `s3`, `gcs` (via the S3 function with HMAC keys) or `azure`. |
 | `backup.url` | Bucket URL prefix. Each backup goes to `<url>/<service>/<database>/<timestamp>`. |
 | `backup.source_role_arn` / `target_role_arn` | Optional IAM role (`extra_credentials(role_arn=…)`). Only valid for a side hosted on AWS. A side without one uses `CH_BACKUP_ACCESS_KEY_ID` / `CH_BACKUP_SECRET_ACCESS_KEY`. |
-| `backup_state` | Written by Phase 1 (`backup_restore`). Tracks the snapshot for reuse. Do not edit. |
+| `backup.max_wait_hours` | Give up waiting on a BACKUP/RESTORE after this long (default 24). It keeps running server-side; a re-run resumes waiting. |
+| `backup_state` | Written by Phase 1 (`backup_restore`). Tracks the snapshot and the anchors recorded for it. Do not edit. |
+| `phase1_hosts` | Source and target Phase 1 ran with. Phase 2 and `--verify-cutover` refuse to run against different hosts. |
 | `migration.lag_threshold_sec` | No longer used: Phase 2 finishes when it reaches the dual-write start. Safe to leave in old configs. |
 
 ---

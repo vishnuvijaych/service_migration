@@ -2,17 +2,17 @@
   "service": "app-db-test",
   "phase": "setup",
   "source": {
-    "host": "FILL_IN_GCP_HOST",
+    "host": "FILL_IN_SOURCE_HOST",
     "port": 8443,
     "user": "default",
-    "password": "FILL_IN_GCP_PASSWORD",
+    "password": "",
     "database": "app_db"
   },
   "target": {
-    "host": "FILL_IN_AWS_HOST",
+    "host": "FILL_IN_TARGET_HOST",
     "port": 8443,
     "user": "default",
-    "password": "FILL_IN_AWS_PASSWORD",
+    "password": "",
     "database": "app_db"
   },
   "migration": {
