@@ -141,7 +141,7 @@ python ch_validate.py --service <name> \
 python ch_validate.py --service <name> --save-report
 ```
 
-Checks: schema drift, engine match, row counts, checksums, replication lag,
+Checks: schema drift, engine match, row counts, checksums, Phase 2 gap coverage,
 static table parity, MV double-count detection, query logging.
 
 ---
@@ -153,13 +153,30 @@ static table parity, MV double-count detection, query logging.
 ```bash
 python ch_migrate.py --service <name> --phase2
 
-# For tmux / nohup / non-interactive sessions:
-python ch_migrate.py --service <name> --phase2 --confirm-dual-write
+# For tmux / nohup / non-interactive sessions, give the dual-write start explicitly:
+python ch_migrate.py --service <name> --phase2 --confirm-dual-write \
+  --dual-write-start "YYYY-MM-DD HH:MM:SS"
 ```
 
-Reads the anchor timestamps saved during Phase 1. Advances bounded windows forward in
-time until lag on all tables falls below the threshold (default: 60s). Saves progress
-after every pass — safe to interrupt and resume. Static tables are skipped automatically.
+Phase 2 closes the gap between the Phase 1 copy and the moment dual-write started.
+It copies bounded windows over `[anchor − buffer, dual-write start)` and is complete when
+every table has reached the dual-write start. Rows after that already reached the target
+through dual-write, so they are not copied again: re-copying them would fire the target's
+materialized views a second time and leave duplicates in ReplacingMergeTree tables.
+
+**Dual-write start** is the UTC time from which *all* writers were writing to both services.
+Pass it with `--dual-write-start`, or enter it at the prompt. If you don't, Phase 2 uses
+the current time. A time that's too late is safe (some dual-written rows get re-copied). A
+time that's too early loses rows. The value is saved to the config, so re-runs reuse it.
+A new Phase 1 clears it.
+
+Saves progress after every pass, so it's safe to interrupt and resume. Static tables are
+skipped automatically. A table that fails 5 windows in a row stops Phase 2 with an error.
+
+**Materialized views:** rows in the anchor buffer are copied by Phase 1 and again by
+Phase 2, so MVs fed by those tables count them twice. Phase 2 lists the affected MVs. For
+MV-heavy services, set `anchor_safety_buffer_hours` to 0 or rebuild those MV targets for
+the buffer period afterwards.
 
 ---
 
@@ -237,7 +254,6 @@ python ch_migrate.py --service <name> --list-runs
   "migration": {
     "table_workers": 5,
     "delta_window_hours": 1,
-    "lag_threshold_sec": 60,
     "anchor_safety_buffer_hours": 1
   },
   "tables": {
@@ -253,8 +269,10 @@ python ch_migrate.py --service <name> --list-runs
 |---|---|
 | `phase` | Updated automatically. Do not edit manually. |
 | `anchors` | Populated by Phase 1. Do not edit manually. |
+| `dual_write_start` | Set by Phase 2 (`--dual-write-start`, prompt, or now). Cleared by a new Phase 1. |
 | `tables` | Auto-populated by `ch_setup.py`. Override `delta_column` per table if needed. |
 | `migration.anchor_safety_buffer_hours` | Phase 2 starts catch-up this many hours before the anchor — covers late-arriving data. |
+| `migration.lag_threshold_sec` | No longer used: Phase 2 finishes when it reaches the dual-write start. Safe to leave in old configs. |
 
 ---
 
